@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>하프타임 자세 상담소</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="휴대폰으로 찍기만 하면 축구 기본 자세(낮은 자세)와 리프팅을 몸 점으로 분석해 고칠 점을 알려 주는 무료 도구. 영상은 휴대폰 밖으로 나가지 않아요.">
+<meta name="theme-color" content="#F5ECD9">
+<meta property="og:type" content="website">
+<meta property="og:title" content="하프타임 자세 상담소 · 무료 축구 자세 점검">
+<meta property="og:description" content="기본 자세(낮은 자세)와 리프팅을 휴대폰으로 찍으면 몸 점으로 분석해 고칠 점 하나를 알려 줘요. 영상은 휴대폰 밖으로 나가지 않아요.">
+<meta property="og:image" content="https://tim-ahn83.github.io/halftime-pose/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:url" content="https://tim-ahn83.github.io/halftime-pose/">
+<meta property="og:locale" content="ko_KR">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Noto+Sans+KR:wght@400;700;800;900&display=swap">
+<link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/lifting.css">
+<link rel="stylesheet" href="css/stance.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <a class="wordmark" href="#home" aria-label="하프타임 자세 상담소 처음 화면">
+      <span class="wordmark-top">하프타임<span class="wordmark-dot"></span></span>
+      <span class="wordmark-sub">자세 상담소</span>
+    </a>
+    <div class="topbar-right">
+      <button class="icon-btn" id="sound-btn" type="button" aria-label="소리 끄기"></button>
+      <button class="icon-btn" id="info-btn" type="button" aria-label="안내 · 찍는 법·선수 카드·개인정보"><span class="ic-wrap" data-ic="info"></span></button>
+    </div>
+  </header>
+
+  <main id="screen" tabindex="-1"></main>
+
+  <!-- 탭 3칸(2026-12-08 A+C 디자인). 퀴즈·대회가 생기면 연습 다음에 끼운다. 안내는 위쪽 (i) -->
+  <nav class="tabbar" aria-label="메뉴">
+    <button type="button" data-nav="home"><span class="ic-wrap" data-ic="home"></span>홈</button>
+    <button type="button" data-nav="stance"><span class="ic-wrap" data-ic="stance"></span>연습</button>
+    <button type="button" data-nav="records"><span class="ic-wrap" data-ic="chart"></span>내 기록</button>
+  </nav>
+</div>
+
+<div id="overlay-root"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<canvas id="fx-canvas" aria-hidden="true"></canvas>
+
+<script src="js/core.js"></script>
+<script src="js/audio.js"></script>
+<script src="js/fx.js"></script>
+<script src="js/skeleton.js"></script>
+<script src="js/share.js"></script>
+<script src="js/inapp.js"></script>
+<script src="js/pose-engine.js"></script>
+<script src="js/lifting-analyzer.js"></script>
+<script src="js/lifting-sim.js"></script>
+<script src="js/lifting.js"></script>
+<script src="js/stance-analyzer.js"></script>
+<script src="js/stance-sim.js"></script>
+<script src="js/coach.js"></script>
+<script src="js/stance.js"></script>
+<script src="js/home.js"></script>
+<script src="js/records.js"></script>
+<script src="js/more.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
