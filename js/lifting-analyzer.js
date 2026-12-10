@@ -11,6 +11,7 @@
  *   1) 공의 세로 위치를 이어 붙이고(짧은 빈칸은 메움) 살짝 부드럽게 한다.
  *   2) 공이 내려오다 다시 올라가는 순간(방향 바뀜)을 찾는다.
  *   3) 그 순간 공이 땅 근처면 "땅에 튐", 몸(발·허벅지·머리·가슴) 근처면 "터치".
+ *      닿은 곳은 왼발·오른발로만 낸다(2026-12-10): 허벅지·머리·가슴도 발 터치로 세고, 원래 판단은 touch.detail 에 남긴다.
  *   4) 땅에 튀거나, 공을 0.6초 넘게 놓치거나, 터치 사이가 1.8초 넘게 벌어지면 연속이 끊긴다.
  *   5) 가장 긴 연속 = 기록.
  *
@@ -69,6 +70,294 @@
     return Math.hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
   }
   const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+  /** 닿은 곳은 왼발·오른발로만 센다(2026-12-10 사장님 결정): 허벅지·머리·가슴·모름도 모두 발 터치로 친다.
+   *  어느 발인지: ① 발이면 그 발 ② 허벅지면 그 다리 ③ 그 순간 더 들린 발 ④ 바로 앞 터치와 같은 발 ⑤ 주로 쓰는 발.
+   *  원래 판단은 tc.detail 에 남긴다(발 각도 같은 자세 점검은 진짜 발 터치만 쓰려고). */
+  function footOnly(touches, poseOf, groundY, Hb, strong) {
+    let prev = null;
+    touches.forEach((tc) => {
+      tc.detail = tc.surface;
+      let side = tc.surface === 'left' || tc.surface === 'right' ? tc.surface : tc.surface === 'thigh' && tc.foot ? tc.foot : null;
+      if (!side) {
+        const p = poseOf(tc);
+        if (p) {
+          const low = (S) => Math.max(p[S.heel] ? p[S.heel].y : -Infinity, p[S.toe] ? p[S.toe].y : -Infinity, p[S.ank] ? p[S.ank].y : -Infinity);
+          const l = low(SIDE.left), r = low(SIDE.right);
+          if (isFinite(l) && isFinite(r) && Math.abs(l - r) >= Hb * 0.03) side = l < r ? 'left' : 'right';
+        }
+      }
+      if (!side && prev && tc.t - prev.t <= 1.8) side = prev.surface;
+      if (!side) side = strong;
+      tc.surface = side;
+      tc.foot = side;
+      prev = tc;
+    });
+  }
+
+  /**
+   * 공이 날아간 길로 "어느 소리에서 공의 길이 꺾였나" 찾기 (2026-12-10, 실제 영상으로 다시 만듦).
+   *  - 떠 있는 공은 포물선(중력)으로 난다. 발·땅에 닿을 때만 길이 꺾인다.
+   *  - 소리가 난 시각들을 '꺾였을 수도 있는 곳'으로 두고, 본 공 위치들을 가장 잘 설명하는 꺾임 조합을 고른다
+   *    (꺾임 하나마다 벌점 → 꼭 필요한 곳만 꺾인다. 메아리·발소리·말소리에서는 포물선이 그대로 이어지므로 꺾이지 않는다).
+   *  - 꺾인 곳 앞뒤 포물선이 만나는 시각 = 화면에서 실제로 닿은 시각 → 소리가 화면보다 얼마나 늦는지(lag)도 여기서 나온다
+   *    (멀리서 찍으면 소리가 늦게 온다: 20m에서 0.06초).
+   * obs: [{ t, h }] 시간순, h = 공 가운데 높이(땅에서, 키 기준). onT: 소리 시각들. Gn0: 중력(키/초²). lag0: 처음 가정하는 늦음(초, 음수 = 소리가 늦음)
+   * → { info:[{ state:'break'|'free'|'unknown', tau, h, dv }], lag, lagKnown, G, breaks } | null
+   */
+  function flightBreaks(obs, onT, Gn0, lag0, soft, noLag, faint) {
+    const N = onT.length;
+    if (!N || obs.length < 3) return null;
+    const SIG = 0.05, SIGB = 0.11, CAP = 6, LAM = 9, EDGE = 0.016;
+    function run(Gn, L) {
+      const tau = onT.map((t) => t + L);
+      const tOf = (k) => (k < 0 ? -Infinity : k >= N ? Infinity : tau[k]);
+      const memo = new Map();
+      const seg = (i, j) => {
+        const key = (i + 1) * 4096 + j;
+        let out = memo.get(key);
+        if (out) return out;
+        const a = tOf(i), b = tOf(j);
+        // 맨 앞(첫 소리 전 0.6초)·맨 뒤(마지막 소리 뒤 0.6초)까지만 본다. 그 밖은 공을 들고 있거나 굴러가는 중
+        const lo = isFinite(a) ? a - EDGE : tau[0] - 0.6, hi = isFinite(b) ? b + EDGE : tau[N - 1] + 0.6;
+        const t0 = isFinite(a) ? a : isFinite(b) ? b : obs[0].t;
+        let S = 0, Su = 0, Suu = 0, Sz = 0, Suz = 0, n = 0, inner = 0, tMin = Infinity, tMax = -Infinity;
+        const list = [];
+        for (let q = 0; q < obs.length; q++) {
+          const o = obs[q];
+          if (o.t < lo) continue;
+          if (o.t > hi) break;
+          const edge = (isFinite(a) && Math.abs(o.t - a) <= EDGE) || (isFinite(b) && Math.abs(o.t - b) <= EDGE);
+          const sg = edge ? SIGB : SIG, w = 1 / (sg * sg), u = o.t - t0, z = o.h + (Gn / 2) * u * u;
+          S += w; Su += w * u; Suu += w * u * u; Sz += w * z; Suz += w * u * z;
+          n++; if (!edge) inner++;
+          if (o.t < tMin) tMin = o.t;
+          if (o.t > tMax) tMax = o.t;
+          list.push({ u, h: o.h, w, t: o.t, edge });
+        }
+        out = { n, inner, cost: 0, fit: null, list };
+        const den = S * Suu - Su * Su;
+        if (n >= 2 && tMax - tMin >= 0.05 && Math.abs(den) > 1e-9) {
+          const v = (S * Suz - Su * Sz) / den, h0 = (Sz - v * Su) / S;
+          out.fit = { h: (t) => { const u = t - t0; return h0 + v * u - (Gn / 2) * u * u; }, v: (t) => v - Gn * (t - t0), span: tMax - tMin };
+          if (n >= 3) { let c = 0; list.forEach((o) => { const r = o.h - (h0 + v * o.u - (Gn / 2) * o.u * o.u); c += Math.min(o.w * r * r, CAP); }); out.cost = c; }
+        }
+        memo.set(key, out);
+        return out;
+      };
+      const best = new Array(N + 2).fill(Infinity), from = new Array(N + 2).fill(-2);
+      best[0] = 0;
+      for (let j = 0; j <= N; j++) {
+        for (let i = -1; i < j; i++) {
+          if (best[i + 1] === Infinity) continue;
+          // 작은 소리(되살린 소리 포함)는 조금 더 비싸게: 공 위치로 가를 수 없을 땐 또렷한 소리 쪽을 꺾인 곳으로 본다
+          const c = best[i + 1] + seg(i, j).cost + (j < N ? LAM + (faint && faint[j] ? 3 : 0) : 0);
+          if (c < best[j + 1] - 1e-9) { best[j + 1] = c; from[j + 1] = i; }
+        }
+      }
+      const chain = [N];
+      for (let j = N; j >= 0;) { const i = from[j + 1]; chain.push(i); if (i < 0) break; j = i; }
+      chain.reverse(); // [-1, 꺾인 곳들…, N]
+      return { cost: best[N + 1], chain, seg, tau, Gn, L };
+    }
+    // 중력 맞추기: 아이 키를 정확히 모르므로 몇 가지 값 중 공의 길을 가장 잘 설명하는 것을 고른다
+    let R = null;
+    [1, 0.9, 1.1, 0.8, 1.25].forEach((m) => {
+      const r = run(Gn0 * m, lag0);
+      r.score = r.cost + 8 * Math.abs(Math.log(m)); // 나이로 어림한 키에서 크게 벗어나지 않게
+      if (!R || r.score < R.score - 1e-6) R = r;
+    });
+    // 소리 늦음 맞추기: 꺾인 곳마다 앞뒤 포물선이 만나는 시각을 구해 소리 시각과 비교
+    let lagKnown = false;
+    const meet = (r, k) => {
+      const ci = r.chain.indexOf(k);
+      if (ci <= 0) return null;
+      // 믿을 수 있는 구간 = 한 번 날아간 길: 이웃한 두 소리 사이이거나(사이에 다른 소리 없음), 공 3개 이상이 포물선에 잘 맞는 구간.
+      // (사이에 '모름'인 소리가 낀 채 공 2개만으로 맞춘 구간은 서로 다른 두 길을 이은 엉뚱한 포물선일 수 있다)
+      const pure = (S, i, j) => (S.fit && (j - i === 1 || i < 0 || j >= N || (S.n >= 3 && S.cost / S.n < 3)) ? S : Object.assign({}, S, { fit: null }));
+      const A = pure(r.seg(r.chain[ci - 1], k), r.chain[ci - 1], k), B = pure(r.seg(k, r.chain[ci + 1]), k, r.chain[ci + 1]);
+      if (!A.fit || !B.fit) return { A, B, ts: null };
+      const t = r.tau[k], dv = A.fit.v(t) - B.fit.v(t); // 닿기 전엔 내려오고(−) 닿은 뒤엔 올라간다(+) → 보통 음수
+      if (dv > -0.8) return { A, B, ts: null, dv };
+      const ts = t - (A.fit.h(t) - B.fit.h(t)) / dv;
+      // 소리 늦음을 아직 모를 땐 넓게(±0.22초), 알고 난 뒤엔 좁게(±0.06초) 받는다. 그보다 멀면 어느 한쪽 포물선이 틀린 것
+      return { A, B, dv, raw: ts, ts: Math.abs(ts - t) <= (lagKnown ? 0.06 : 0.22) ? ts : null };
+    };
+    /* 꺾인 곳 바로잡기: 진짜 터치 바로 옆에 다른 소리(발소리·말소리)가 있고 그 사이에 본 공이 없으면,
+       어느 쪽에서 꺾였다고 해도 공 위치는 똑같이 설명된다 → 앞뒤 포물선이 만나는 시각에 더 가까운 소리를 꺾인 곳으로 고른다. */
+    const refine = (r) => {
+      for (let ci = 1; ci < r.chain.length - 1; ci++) {
+        const k = r.chain[ci], lo = r.chain[ci - 1], hi = r.chain[ci + 1];
+        if (hi - lo <= 2) continue;
+        const m = meet(r, k);
+        if (!m || m.raw == null) continue;
+        let bk = k, bd = Math.abs(r.tau[k] - m.raw);
+        for (let q = lo + 1; q < hi; q++) {
+          if (q === k) continue;
+          const d = Math.abs(r.tau[q] - m.raw);
+          if (d + 0.015 >= bd) continue;
+          const a = Math.min(r.tau[k], r.tau[q]) - EDGE, b = Math.max(r.tau[k], r.tau[q]) + EDGE;
+          if (obs.some((o) => o.t > a && o.t < b)) continue; // 사이에 본 공이 있으면 처음 고른 것이 맞다
+          bk = q; bd = d;
+        }
+        if (bk !== k) r.chain[ci] = bk;
+      }
+      return r;
+    };
+    refine(R);
+    for (let it = 0; it < 3; it++) {
+      const ls = [];
+      R.chain.slice(1, -1).forEach((k) => { if ((soft && soft[k]) || (noLag && noLag[k])) return; const m = meet(R, k); if (m && m.ts != null && m.A.fit.span >= 0.08 && m.B.fit.span >= 0.08) ls.push(m.ts - onT[k]); });
+      if (ls.length < 3) break;
+      const L = clamp(median(ls), -0.25, 0.08);
+      lagKnown = true;
+      if (Math.abs(L - R.L) <= 0.012) break;
+      R = refine(run(R.Gn, L));
+    }
+    const info = onT.map((t, k) => {
+      const ci = R.chain.indexOf(k);
+      if (ci > 0) {
+        const m = meet(R, k);
+        // 소리 늦음을 알면 닿은 시각 = 소리 시각 + 늦음(여러 터치로 구한 값이라 한두 개 잘못 본 공에 흔들리지 않는다).
+        // 그 시각에 앞 길과 뒤 길의 높이가 서로 맞아야(15% 안) 닿은 높이를 믿는다.
+        const tc = lagKnown || m.ts == null ? R.tau[k] : m.ts;
+        let hs = [m.A.fit ? m.A.fit.h(tc) : null, m.B.fit ? m.B.fit.h(tc) : null].filter((v) => v != null && v > -0.2 && v < 1.8);
+        if (hs.length === 2 && Math.abs(hs[0] - hs[1]) > 0.15) hs = []; // 앞뒤 길이 닿은 곳에서 만나지 않는다 = 어느 한쪽이 틀림 → 높이는 모름
+        return { state: 'break', tau: tc, h: hs.length ? mean(hs) : null, dv: m.dv == null ? null : m.dv, exact: m.ts != null, vin: m.A.fit ? m.A.fit.v(tc) : null, vout: m.B.fit ? m.B.fit.v(tc) : null, ts: m.raw == null || Math.abs(m.raw - R.tau[k]) > 0.3 ? null : m.raw };
+      }
+      // 꺾이지 않은 곳: 이 소리를 품은 구간에 공이 앞뒤로 충분히 보였으면 '그대로 날아감(free)'
+      let ia = -1, ib = N;
+      for (let c = 0; c + 1 < R.chain.length; c++) if (R.chain[c] < k && R.chain[c + 1] > k) { ia = R.chain[c]; ib = R.chain[c + 1]; }
+      const S = R.seg(ia, ib), tk = R.tau[k];
+      let nB = 0, nA = 0;
+      S.list.forEach((o) => { if (o.edge) return; if (o.t < tk - EDGE && o.t > tk - 0.9) nB++; else if (o.t > tk + EDGE && o.t < tk + 0.9) nA++; });
+      const okFit = S.fit && S.n >= 3 && S.cost / S.n < 3;
+      // 앞뒤로 공이 보였고(합쳐 3개 이상) 한 포물선에 잘 맞는다 = 이 소리에서는 공의 길이 안 바뀌었다
+      // (공 3개뿐일 땐 공이 머리 높이쯤 떠 있을 때만: 허벅지로 살짝 받은 공·땅 근처의 작은 튐은 공 몇 개로는 '안 꺾였다'고 말할 수 없다)
+      const free = okFit && ((nB >= 2 && nA >= 2) || (nB >= 1 && nA >= 1 && nB + nA >= 3 && S.fit.h(tk) >= 1.0));
+      // 높이: 그대로 날아갔으면 그 포물선에서, 모르면 바로 앞(또는 바로 뒤) 한 구간의 공 2개로 맞춘 포물선에서(한쪽만 있어도 '어느 높이로 왔나'는 안다)
+      let h = free ? S.fit.h(tk) : null;
+      if (!free) {
+        const hs = [k > 0 ? R.seg(k - 1, k) : null, k + 1 < N ? R.seg(k, k + 1) : null].map((q) => (q && q.fit && q.inner >= 2 ? q.fit.h(tk) : null)).filter((v) => v != null && v > -0.2 && v < 1.8);
+        if (hs.length) h = mean(hs);
+      }
+      return { state: free ? 'free' : 'unknown', tau: tk, h, dv: 0, nB, nA };
+    });
+    return { info, lag: R.L, lagKnown, G: R.Gn, breaks: R.chain.length - 2 };
+  }
+
+  /**
+   * 소리 없이 닿은 곳 찾기. 공은 닿지 않으면 한 포물선으로 날아간다 → 이웃한 두 닿음 사이(spans)에서 본 공이
+   * 한 포물선으로는 안 맞고, [앞 포물선(공 3개 이상)] + [뒤 포물선(공 4개 이상, 0.3초 이상)]으로 딱 나뉘며,
+   * 둘이 한 점에서 만나 위로 꺾이고(내려오다 → 올라감), 그 뒤 공이 실제로 키의 25% 넘게 다시 떠올랐으면 → 그 시각에 닿은 것.
+   * (공을 손으로 잡거나 들고 있는 구간은 포물선이 아니어서 걸러진다. 몸에서 먼 곳의 꺾임도 뺀다)
+   * obs = [{ t, h, dx }] (h = 공 높이, dx = 몸 가운데에서 옆으로 떨어진 거리. 둘 다 키 기준) → [{ t, h }]
+   */
+  function silentBreaks(obs, spans, Gn) {
+    // 공 4개 이상이면 중력까지 함께 맞춘다(아이 키·카메라 기울기에 따라 화면 속 중력이 달라 보인다).
+    // 맞춘 중력이 어림값의 0.55~1.7배를 벗어나면 날아가는 공이 아니다(손에 든 공·굴러가는 공).
+    const fit = (pts) => {
+      const t0 = pts[0].t, n = pts.length;
+      if (n < 3) return null;
+      let c0, c1, g = Gn;
+      if (n >= 4) {
+        const sm = [0, 0, 0, 0, 0], bb = [0, 0, 0];
+        pts.forEach((o) => { const u = o.t - t0; let w = 1; for (let k = 0; k < 5; k++) { sm[k] += w; w *= u; } bb[0] += o.h; bb[1] += o.h * u; bb[2] += o.h * u * u; });
+        const M = [[sm[0], sm[1], sm[2], bb[0]], [sm[1], sm[2], sm[3], bb[1]], [sm[2], sm[3], sm[4], bb[2]]];
+        for (let i = 0; i < 3; i++) {
+          let pv = i;
+          for (let r = i + 1; r < 3; r++) if (Math.abs(M[r][i]) > Math.abs(M[pv][i])) pv = r;
+          const tmp = M[i]; M[i] = M[pv]; M[pv] = tmp;
+          if (Math.abs(M[i][i]) < 1e-12) return null;
+          for (let r = 0; r < 3; r++) { if (r === i) continue; const f = M[r][i] / M[i][i]; for (let c = i; c < 4; c++) M[r][c] -= f * M[i][c]; }
+        }
+        c0 = M[0][3] / M[0][0]; c1 = M[1][3] / M[1][1]; g = -2 * (M[2][3] / M[2][2]);
+        if (!(g >= Gn * 0.55 && g <= Gn * 1.7)) return null;
+      } else {
+        let S = 0, Su = 0, Suu = 0, Sz = 0, Suz = 0;
+        pts.forEach((o) => { const u = o.t - t0, z = o.h + (Gn / 2) * u * u; S++; Su += u; Suu += u * u; Sz += z; Suz += u * z; });
+        const den = S * Suu - Su * Su;
+        if (Math.abs(den) < 1e-9) return null;
+        c1 = (S * Suz - Su * Sz) / den; c0 = (Sz - c1 * Su) / S;
+      }
+      const h = (t) => { const u = t - t0; return c0 + c1 * u - (g / 2) * u * u; };
+      let c = 0, worst = 0;
+      pts.forEach((o) => { const r = Math.abs(o.h - h(o.t)); c += r * r; if (r > worst) worst = r; });
+      return { h, v: (t) => c1 - g * (t - t0), rms: Math.sqrt(c / n), worst, g };
+    };
+    const good = (f) => !!f && f.worst <= 0.11 && f.rms <= 0.065;
+    const out = [];
+    spans.forEach((sp) => {
+      let pts = obs.filter((o) => o.t > sp.a && o.t < sp.b);
+      for (let guard = 0; guard < 3 && pts.length >= 7; guard++) {
+        if (good(fit(pts))) break;
+        let nA = 0;
+        for (let n = 3; n <= pts.length - 4; n++) { if (good(fit(pts.slice(0, n)))) nA = n; else if (nA) break; }
+        if (!nA) break;
+        let nB = 0;
+        for (let n = 4; nA + n <= pts.length; n++) { if (good(fit(pts.slice(nA, nA + n)))) nB = n; else if (nB) break; }
+        if (!nB) break;
+        const pa = pts.slice(0, nA), pb = pts.slice(nA, nA + nB);
+        if (pb[pb.length - 1].t - pb[0].t < 0.3 || pb[0].t - pa[nA - 1].t > 0.35) break;
+        const A = fit(pa), B = fit(pb);
+        const tm = (pa[nA - 1].t + pb[0].t) / 2, dv = A.v(tm) - B.v(tm);
+        if (dv > -2.5) break;
+        const ts = tm - (A.h(tm) - B.h(tm)) / dv;
+        if (ts < pa[nA - 1].t - 0.07 || ts > pb[0].t + 0.07) break;
+        const h = (A.h(ts) + B.h(ts)) / 2;
+        if (h < -0.12 || h > 1.2 || B.v(ts) < 2) break;
+        if (Math.max.apply(null, pb.map((o) => o.h)) - h < 0.25) break; // 실제로 다시 떠올랐나
+        const dxs = [pa[nA - 1].dx, pb[0].dx].filter((v) => v != null);
+        if (dxs.length && Math.min.apply(null, dxs) > 0.9) break; // 몸에서 먼 곳
+        out.push({ t: ts, h });
+        pts = pts.slice(nA);
+      }
+    });
+    return out;
+  }
+
+  /**
+   * 어느 장면을 볼지 정하기 (엔진과 시험이 같은 계획을 쓴다).
+   *  air(times, dur): 소리와 소리 사이, 공이 떠 있을 시각들. 소리가 화면보다 0~0.12초 늦을 수 있으므로
+   *                   구간의 [앞 소리+0.04초, 뒤 소리−0.13초] 안에서만 고른다(닿는 순간과 섞이지 않게).
+   *  contact(onsets, lag): 소리마다 닿는 순간(소리 시각 + lag) 앞뒤 장면. 가운데 장면에서만 공을 찾는다.
+   */
+  const framePlan = {
+    air(times, dur, interval) {
+      const ts = times.slice().sort((a, b) => a - b);
+      const out = [];
+      const push = (t) => { if (t > 0.02 && (!dur || t < dur - 0.03)) out.push(+t.toFixed(4)); };
+      const many = ts.length > 45;
+      // 소리가 안 들린 터치(목소리·바람에 묻힘, 살짝 닿음)를 공의 길로 찾으려면 공을 촘촘히(0.11초마다) 봐야 한다.
+      // 보통 간격보다 훨씬 긴 사이, 그리고 마지막 소리 뒤 2.4초까지만 그렇게 본다(모두 합쳐 60장까지).
+      const I = interval || 0.7;
+      let extra = 0;
+      const dense = (from, to) => { for (let t = from; t < to && extra < 60; t += 0.11) { push(t); extra++; } };
+      for (let i = 0; i <= ts.length; i++) {
+        const a = i > 0 ? ts[i - 1] : null, b = i < ts.length ? ts[i] : null;
+        if (a != null && b != null && b - a <= 1.7) {
+          const lo = a + 0.04, W = b - 0.13 - lo;
+          if (W >= 0.1 && !(many && W < 0.22)) { push(lo + W * 0.2); if (W >= 0.75) push(lo + W * 0.5); push(lo + W * 0.8); }
+          else if (W >= 0.02) push(lo + W / 2);
+          if (b - a > Math.max(1.0, I * 1.45)) dense(a + 0.1, b - 0.1);
+        } else {
+          if (a != null) { push(a + 0.1); push(a + 0.3); dense(a + 0.21, Math.min(b != null ? b - 0.08 : Infinity, a + 2.4)); } // 마지막 터치 뒤 날아가는 길
+          if (b != null) { push(b - 0.42); push(b - 0.2); } // 첫 터치 앞 내려오는 길
+        }
+      }
+      const sorted = out.sort((p, q) => p - q), keep = [];
+      sorted.forEach((t) => { if (!keep.length || t - keep[keep.length - 1] > 0.03) keep.push(t); });
+      return keep;
+    },
+    contactCount(n) { return n > 40 ? n * 2 : n * 3; },
+    contact(onsets, lag) {
+      const L = lag == null ? -0.03 : lag;
+      const offs = onsets.length > 40 ? [0.005, 0.045] : [-0.035, 0.005, 0.045];
+      const out = [];
+      onsets.forEach((o, m) => offs.forEach((d) => out.push({ t: Math.max(0, o.t + L + d), m, ball: d === 0.005 })));
+      return out;
+    },
+  };
 
   /** 공에 닿은 순간의 몸 자세로 점검 9가지(공 길이 없으면 공 높이·흘러감은 빠짐) → 점수·고칠 점·잘한 점 */
   function buildChecks(S) {
@@ -628,6 +917,7 @@
       if (r.endReason === 'ground') r.endReason = 'drop';
     });
     touches.forEach((tc) => { tc.run = runs.findIndex((r) => r.touches.indexOf(tc) >= 0); });
+    footOnly(touches, (tc) => (tc.pi != null ? P[tc.pi] : null), groundY, Hb, strong);
 
     const count = runs.length ? Math.max.apply(null, runs.map((r) => r.count)) : 0;
     const bestRunIdx = runs.findIndex((r) => r.count === count);
@@ -638,11 +928,11 @@
         if (tc.surface === weak) { c++; weakCount = Math.max(weakCount, c); } else c = 0;
       });
     });
-    const surfaces = { left: 0, right: 0, thigh: 0, head: 0, chest: 0, unknown: 0 };
+    const surfaces = { left: 0, right: 0 };
     touches.forEach((tc) => { surfaces[tc.surface] = (surfaces[tc.surface] || 0) + 1; });
 
     // 8) 자세 재기 — 공 높이·흘러감·리듬은 공 길에서 재고, 몸 자세 점검은 buildChecks(소리 방식과 같이 씀)
-    const posed = touches.filter((tc) => tc.pi != null).map((tc) => ({ p: P[tc.pi], surface: tc.surface }));
+    const posed = touches.filter((tc) => tc.pi != null).map((tc) => ({ p: P[tc.pi], surface: tc.detail }));
     // 공 높이(터치와 터치 사이 가장 높은 곳), 흘러감, 리듬
     const apexH = [], apexHigh = [], drifts = [], intervals = [];
     runs.forEach((r) => {
@@ -686,7 +976,7 @@
       totalTouches: touches.length,
       runs: runs.map((r) => ({ count: r.count, start: r.start, end: r.end, dropT: r.dropT, endReason: r.endReason, touches: r.touches.map((tc) => touches.indexOf(tc)) })),
       bestRun: bestRunIdx,
-      touches: touches.map((tc) => ({ t: tc.t, surface: tc.surface, foot: tc.foot, x: tc.x / W, y: tc.y / H, run: tc.run, label: KO[tc.surface] })),
+      touches: touches.map((tc) => ({ t: tc.t, surface: tc.surface, foot: tc.foot, detail: tc.detail, x: tc.x / W, y: tc.y / H, run: tc.run, label: KO[tc.surface] })),
       grounds: grounds.map((g) => ({ t: g.t, x: g.x / W })),
       // 연속을 끝낸 '손으로 잡음'만 알려 준다(첫 터치 전에 손으로 던져 올린 것은 빼고)
       catches: catches.filter((c) => runs.some((r) => r.endReason === 'catch' && r.catchT === c.t)).map((c) => ({ t: c.t, x: c.x / W })),
@@ -723,6 +1013,8 @@
     const dur = input.duration || 0;
     const onsets = (input.onsets || []).slice().sort((a, b) => a.t - b.t);
     const moments = input.moments || [];
+    // moments[i] 는 (시각 순서) i번째 소리의 장면. 시각(t)이 안 적혀 있으면 그 소리 시각을 적어 둔다
+    if (moments.length === onsets.length) moments.forEach((m, i) => { if (m.t == null) m.t = onsets[i].t; });
     const momentFor = (t) => {
       let best = null, bd = 0.05;
       moments.forEach((m) => { const d = Math.abs(m.t - t); if (d < bd) { bd = d; best = m; } });
@@ -731,36 +1023,174 @@
     const toPx = (pose) => (pose ? pose.map((q) => (q ? { x: q.x * W, y: q.y * H, v: q.v == null ? 1 : q.v } : null)) : null);
     const toBall = (b) => (b ? { x: b.x * W, y: b.y * H, r: (b.r || 0.03) * W, score: b.score == null ? 1 : b.score } : null);
 
-    // 몸 크기·땅·방향 (모든 순간의 몸 점에서)
-    const bodyH = [], groundArr = [], dirArr = [];
+    // 몸 크기·땅·방향 (닿는 장면 + 떠 있는 장면의 몸 점에서)
+    const air = (input.air || []).slice().sort((a, b) => a.t - b.t);
+    const bodyH = [], groundArr = [], dirArr = [], gref = [];
     let poseFrames = 0;
-    moments.forEach((m) => (m.frames || []).forEach((f) => {
+    const lowOf = (p) => Math.max(p[L.lHeel].y, p[L.rHeel].y, p[L.lToe] ? p[L.lToe].y : 0, p[L.rToe] ? p[L.rToe].y : 0);
+    const seePose = (f, isMoment) => {
       const p = toPx(f.pose);
       if (!p || !p[L.nose] || !p[L.lHeel] || !p[L.rHeel]) return;
-      poseFrames++;
-      const low = Math.max(p[L.lHeel].y, p[L.rHeel].y, p[L.lToe].y, p[L.rToe].y);
+      if (isMoment) poseFrames++;
+      const low = lowOf(p);
       groundArr.push(low);
       bodyH.push((low - p[L.nose].y) * 1.1);
-      dirArr.push((p[L.lToe].x - p[L.lHeel].x) + (p[L.rToe].x - p[L.rHeel].x));
-    }));
+      gref.push({ t: f.t, g: low, hb: (low - p[L.nose].y) * 1.1 });
+      if (p[L.lToe] && p[L.rToe]) dirArr.push((p[L.lToe].x - p[L.lHeel].x) + (p[L.rToe].x - p[L.rHeel].x));
+    };
+    moments.forEach((m) => (m.frames || []).forEach((f) => seePose(f, true)));
+    air.forEach((a) => seePose(a, false));
+    gref.sort((a, b) => a.t - b.t);
     let Hb = median(bodyH) || H * 0.6;
-    if (Hb < H * 0.15) Hb = H * 0.15;
+    if (Hb < H * 0.08) Hb = H * 0.08;
     const groundY = median(groundArr) == null ? H * 0.9 : median(groundArr);
     const dirMed = median(dirArr);
     const dir = dirMed == null || Math.abs(dirMed) < Hb * 0.04 ? 0 : Math.sign(dirMed);
-    const ballRs = [];
-    moments.forEach((m) => (m.frames || []).forEach((f) => { if (f.ball) ballRs.push(f.ball.r * W); }));
-    const ballR = median(ballRs) || Hb * 0.075;
+    // 찍는 사람이 아이를 따라 움직이면(손에 들고 찍음) 화면 속 땅 높이가 계속 바뀐다 → 장면마다 그 장면의 디딘 발을 땅으로 삼는다.
+    // 세워 두고 찍은 영상(땅 높이가 거의 그대로)은 전체 가운데값을 쓴다(몸 점 흔들림에 덜 흔들린다).
+    const gs = groundArr.slice().sort((a, b) => a - b);
+    const movingCam = gs.length >= 8 && gs[Math.floor(gs.length * 0.9)] - gs[Math.floor(gs.length * 0.1)] > Hb * 0.09;
+    const nearRef = (t) => {
+      let lo = 0, hi = gref.length - 1;
+      if (hi < 0) return null;
+      while (hi - lo > 1) { const md = (lo + hi) >> 1; if (gref[md].t <= t) lo = md; else hi = md; }
+      const a = gref[lo], b = gref[hi];
+      if (t <= a.t || a === b) return Math.abs(a.t - t) <= 0.5 ? a : null;
+      if (t >= b.t) return Math.abs(b.t - t) <= 0.5 ? b : null;
+      if (b.t - a.t > 1) return Math.abs(a.t - t) < Math.abs(b.t - t) ? (Math.abs(a.t - t) <= 0.5 ? a : null) : (Math.abs(b.t - t) <= 0.5 ? b : null);
+      const q = (t - a.t) / (b.t - a.t);
+      return { g: a.g + (b.g - a.g) * q, hb: a.hb + (b.hb - a.hb) * q };
+    };
+    const gAt = (f) => { // 그 장면의 땅 높이(px)
+      if (!movingCam) return groundY;
+      const p = toPx(f.pose);
+      if (p && p[L.lHeel] && p[L.rHeel]) return lowOf(p);
+      const r = nearRef(f.t);
+      return r ? r.g : groundY;
+    };
+    const hbAt = (t) => { // 그 무렵의 몸 크기(px): 줌·거리가 바뀌는 영상에서만 따로 구한다
+      if (!movingCam) return Hb;
+      const near = gref.filter((r) => Math.abs(r.t - t) <= 1).map((r) => r.hb);
+      const md = near.length >= 3 ? median(near) : null;
+      return md ? clamp(md, Hb * 0.6, Hb * 1.6) : Hb;
+    };
+    // 공 후보: 장면마다 여러 개가 올 수 있다(f.balls). 영상 내내 같은 자리에 있는 것(바닥에 놓인 다른 공·둥근 물건)은 뺀다.
+    const candsOf = (f) => {
+      if (!f._c) {
+        const g = gAt(f), hb = hbAt(f.t);
+        f._c = (f.balls && f.balls.length ? f.balls : f.ball ? [f.ball] : []).map(toBall).filter(Boolean);
+        const fp = toPx(f.pose), cx = fp && fp[L.lHip] && fp[L.rHip] ? (fp[L.lHip].x + fp[L.rHip].x) / 2 : null;
+        f._c.forEach((b) => { b.h = (g - b.y) / hb; b.rn = b.r / hb; b.dx = cx == null ? null : Math.abs(b.x - cx) / hb; }); // h = 공 가운데 높이(땅에서, 키 기준)
+      }
+      return f._c;
+    };
+    const allObs = [];
+    moments.forEach((m) => (m.frames || []).forEach((f) => candsOf(f).forEach((b) => allObs.push({ t: f.t, b, k: 'c' }))));
+    air.forEach((a) => candsOf(a).forEach((b) => allObs.push({ t: a.t, b, k: 'a' })));
+    if (allObs.length >= 6 && !movingCam) {
+      // 놓여 있는 공은 '닿는 장면'과 '떠 있는 장면' 어디에서나 같은 자리에 나온다(각각 30% 넘게).
+      // 차고 있는 공은 떠 있는 장면끼리는 비슷한 자리에 찍혀도, 닿는 장면에서는 발 쪽에 있다 → 두 쪽에 다 나오는지로 가른다.
+      const rad = Math.max(Hb * 0.03, 3);
+      const nC = moments.length, nA = air.length;
+      allObs.forEach((o) => {
+        const near = allObs.filter((q) => dist(q.b, o.b) < rad);
+        const cN = new Set(near.filter((q) => q.k === 'c').map((q) => Math.round(q.t * 10))).size; // 닿는 장면은 순간마다 여러 장 → 순간 수로 센다
+        const aN = near.filter((q) => q.k === 'a').length;
+        const onGround = (groundY - o.b.y - o.b.r) / Hb < 0.06;
+        if (nA >= 4 ? (cN >= Math.max(3, nC * 0.3) && aN >= Math.max(3, nA * 0.3)) : (onGround && cN >= Math.max(4, nC * 0.5))) o.b.still = true;
+      });
+    }
+    const pick = (f) => (f ? candsOf(f).filter((b) => !b.still).sort((a, b) => b.score - a.score)[0] || null : null);
+    const ballRs = [], ballRn = [];
+    allObs.forEach((o) => { if (!o.b.still) { ballRs.push(o.b.r); ballRn.push(o.b.rn); } });
+    const ballR = clamp(median(ballRs) || Hb * 0.075, Hb * 0.045, Hb * 0.12);
+    const rN = clamp(median(ballRn) || 0.075, 0.045, 0.12); // 공 반지름(키 기준)
 
+    /* 공이 날아간 길(flightBreaks): 본 공 위치(떠 있는 장면 + 닿는 장면)로 어느 소리에서 길이 꺾였는지 정한다.
+       메아리 쌍(뒤 소리에 echoOf 표시)은 한 곳으로 묶어 넣고, 꺾였다면 실제 닿은 시각에 더 가까운 쪽을 진짜로 본다. */
+    const heightM = clamp(opts.heightM || 1.3, 1.0, 1.9);
+    const Gn0 = 9.8 / heightM; // 중력(키/초²)
+    const airObs = air.map((a) => ({ t: a.t, b: pick(a) })).filter((o) => o.b);
+    const fObs = airObs.map((o) => ({ t: o.t, h: o.b.h, dx: o.b.dx }));
+    moments.forEach((m) => (m.frames || []).forEach((f) => { const b = pick(f); if (b) fObs.push({ t: f.t, h: b.h, dx: b.dx }); }));
+    fObs.sort((a, b) => a.t - b.t);
+    const lag0 = opts.lag0 == null ? -0.045 : opts.lag0;
+    let nodeOf = [], nodes = [], flight = null;
+    const solve = () => {
+      nodeOf = onsets.map(() => -1); nodes = [];
+      onsets.forEach((o, i) => { if (o.echoOf == null) { nodeOf[i] = nodes.length; nodes.push({ i, pair: null }); } });
+      onsets.forEach((o, i) => {
+        if (o.echoOf == null) return;
+        const a = onsets.findIndex((q, k) => k !== i && q.echoOf == null && Math.abs(q.t - o.echoOf) < 0.02);
+        if (a >= 0 && nodes[nodeOf[a]].pair == null) { nodeOf[i] = nodeOf[a]; nodes[nodeOf[a]].pair = i; }
+      });
+      onsets.forEach((o, i) => { if (nodeOf[i] < 0) { nodeOf[i] = nodes.length; nodes.push({ i, pair: null }); } });
+      nodes.sort((a, b) => onsets[a.i].t - onsets[b.i].t);
+      nodes.forEach((nd, k) => { nodeOf[nd.i] = k; if (nd.pair != null) nodeOf[nd.pair] = k; });
+      flight = flightBreaks(fObs, nodes.map((nd) => onsets[nd.i].t), Gn0, lag0,
+        nodes.map((nd) => !!(onsets[nd.i].weak || onsets[nd.i].virtual) && nd.pair == null), nodes.map((nd) => nd.pair != null),
+        nodes.map((nd) => !!(onsets[nd.i].weak || onsets[nd.i].virtual)));
+    };
+    solve();
+    // 소리 없이 닿은 곳: 꺾인 곳과 꺾인 곳 사이(마지막 꺾임 뒤는 2.6초까지)의 공이 두 포물선으로 나뉘면 '소리 없는 닿음'을 하나 끼워 넣는다
+    const silentT = [];
+    if (flight) {
+      const L0 = flight.lagKnown ? flight.lag : lag0;
+      const brk = flight.info.filter((q) => q.state === 'break').map((q) => q.tau).sort((a, b) => a - b);
+      const spans = brk.map((t, i) => ({ a: t + 0.03, b: Math.min(i + 1 < brk.length ? brk[i + 1] - 0.03 : Infinity, t + 2.6) }));
+      silentBreaks(fObs, spans, flight.G).forEach((q) => {
+        if (onsets.some((o) => Math.abs(o.t + L0 - q.t) < 0.15)) return; // 그 자리에 이미 소리가 있다
+        onsets.push({ t: +(q.t - L0).toFixed(4), snr: 0, weak: true, virtual: true, silent: true });
+        silentT.push(+(q.t - L0).toFixed(4));
+      });
+      if (silentT.length) { onsets.sort((a, b) => a.t - b.t); solve(); }
+    }
+    const lagKnown = !!(flight && flight.lagKnown);
+    const lag = flight && flight.lagKnown ? flight.lag : opts.lag0 == null ? -0.03 : opts.lag0; // 닿은 시각 = 소리 시각 + lag
+    // 소리마다: 길이 꺾였나(break) / 그대로 날아갔나(free) / 알 수 없음(unknown)
+    const fl = onsets.map((o, i) => {
+      if (!flight) return { state: 'unknown', tau: o.t + lag, h: null };
+      const nd = nodes[nodeOf[i]], F = flight.info[nodeOf[i]];
+      if (nd.pair == null) return F;
+      // 메아리 쌍: 꺾였으면 실제 닿은 시각에 가까운 쪽이 진짜, 다른 쪽은 메아리
+      if (F.state === 'break') {
+        // 앞뒤 포물선이 만나는 시각(F.ts)에 가까운 쪽이 진짜. 못 구했으면 앞 소리(본 소리)가 진짜
+        const mine = F.ts == null ? 0 : Math.abs(o.t + lag - F.ts), other = F.ts == null ? 0 : Math.abs(onsets[nd.i === i ? nd.pair : nd.i].t + lag - F.ts);
+        let win = F.ts == null ? nd.i === i : nd.i === i ? mine <= other : mine < other;
+        // 닿는 장면의 공이 한쪽에서는 다리 옆에, 다른 쪽에서는 몸에서 멀리 보였으면 그걸 믿는다
+        const j = nd.i === i ? nd.pair : nd.i, me = ballNear(i), ot = ballNear(j);
+        if (me === 'near' && ot === 'far') win = true;
+        else if (me === 'far' && ot === 'near') win = false;
+        return win ? Object.assign({}, F, { tau: o.t + lag }) : { state: 'echo', tau: o.t + lag, h: null };
+      }
+      return Object.assign({}, F, { tau: o.t + lag });
+    });
+    // 소리 i 의 닿는 장면에서 공이 다리 옆(near)에 보였나, 몸에서 먼 곳(far)에 보였나
+    function ballNear(i) {
+      const m = momentFor(onsets[i].t), frs = m ? m.frames || [] : [];
+      const tc = onsets[i].t + lag;
+      const ctr = frs.reduce((b, f) => (!b || Math.abs(f.t - tc - 0.005) < Math.abs(b.t - tc - 0.005) ? f : b), null);
+      const p = ctr ? toPx(ctr.pose) : null, ball = pick(ctr);
+      if (!p || !ball) return null;
+      const v = byBall(p, ball);
+      if (!v || v.s === 'none') return 'far';
+      return v.s === 'left' || v.s === 'right' || v.s === 'thigh' ? 'near' : null;
+    }
     // 몸 자세로 고르기
     function feats(p) {
       const f = { tilt: 0 };
+      const lows = {};
       ['left', 'right'].forEach((s) => {
         const S = SIDE[s];
         const ys = [p[S.heel] && p[S.heel].y, p[S.toe] && p[S.toe].y, p[S.ank] && p[S.ank].y + Hb * 0.03].filter((v) => v != null);
-        const low = ys.length ? Math.max.apply(null, ys) : groundY;
+        lows[s] = ys.length ? Math.max.apply(null, ys) : null;
+      });
+      // 따라가며 찍은 영상은 그 장면의 디딘 발(더 낮은 발)을 땅으로 삼는다
+      const gl = movingCam && (lows.left != null || lows.right != null) ? Math.max(lows.left == null ? -Infinity : lows.left, lows.right == null ? -Infinity : lows.right) : groundY;
+      ['left', 'right'].forEach((s) => {
+        const S = SIDE[s];
         const tl = p[S.hip] && p[S.knee] ? dist(p[S.hip], p[S.knee]) || 1 : 1;
-        f[s] = { elev: (groundY - low) / Hb, thighR: p[S.hip] && p[S.knee] ? (p[S.knee].y - p[S.hip].y) / tl : 1 };
+        f[s] = { elev: (gl - (lows[s] == null ? gl : lows[s])) / Hb, thighR: p[S.hip] && p[S.knee] ? (p[S.knee].y - p[S.hip].y) / tl : 1 };
       });
       if (p[L.lEar] && p[L.rEar] && p[L.nose]) f.tilt = (p[L.nose].y - (p[L.lEar].y + p[L.rEar].y) / 2) / Hb;
       return f;
@@ -810,13 +1240,14 @@
       ].sort((a, b) => a.d - b.d);
       const best = list[0];
       const bottom = ball.y + ballR;
+      const gY = movingCam && p[L.lHeel] && p[L.rHeel] ? lowOf(p) : groundY;
       // 소리가 난 순간과 가장 가까운 장면은 최대 1/60초 어긋난다 → 땅에 떨어지는 빠른 공은 땅 위 몸 높이의 5~9%에 찍힌다
-      if (bottom >= groundY - Hb * 0.09) {
+      if (bottom >= gY - Hb * 0.09) {
         let footUnder = false;
         if (best.s === 'left' || best.s === 'right') {
           const S = SIDE[best.s];
           const sole = Math.max(p[S.toe] ? p[S.toe].y : 0, p[S.heel] ? p[S.heel].y : 0);
-          footUnder = best.d < Hb * 0.06 && bottom < sole - Hb * 0.025 && groundY - sole > Hb * 0.04;
+          footUnder = best.d < Hb * 0.06 && bottom < sole - Hb * 0.025 && gY - sole > Hb * 0.04;
         }
         if (!footUnder) return { s: 'ground', foot: null, d: 0, conf: 0.9 };
       }
@@ -829,10 +1260,14 @@
 
     // 순간마다 정하기
     const events = [];
-    onsets.forEach((o) => {
+    const I0 = input.interval || null;
+    onsets.forEach((o, oi) => {
       const m = momentFor(o.t);
       const frs = m ? m.frames || [] : [];
-      const ctr = frs.reduce((b, f) => (!b || Math.abs(f.t - o.t) < Math.abs(b.t - o.t) ? f : b), null);
+      const F = fl[oi];
+      const tc = F.tau; // 화면에서 닿은 시각(공의 길로 구한 값, 없으면 소리 시각 + lag)
+      // 가운데 장면 = 닿은 시각 바로 뒤(발이 아직 들려 있고 공이 발 근처에 있다)에 가장 가까운 장면
+      const ctr = frs.reduce((b, f) => (!b || Math.abs(f.t - tc - 0.005) < Math.abs(b.t - tc - 0.005) ? f : b), null);
       const votes = {};
       let cp = null;
       frs.forEach((f) => {
@@ -846,40 +1281,88 @@
         if (f === ctr || !cp) cp = p;
       });
       let pv = Object.keys(votes).map((k) => votes[k]).sort((a, b) => b.w - a.w)[0];
-      // 소리 앞뒤 1/30초 안에 한 장면이라도 발·허벅지가 '확실히' 들려 있으면, 발이 땅에 있어 보이는 장면보다 그쪽을 믿는다
+      // 닿는 순간 앞뒤 장면 가운데 한 장면이라도 발·허벅지가 '확실히' 들려 있으면, 발이 땅에 있어 보이는 장면보다 그쪽을 믿는다
       // (빠르게 움직이는 발은 한 장면에서 점이 땅 쪽으로 잘못 찍히기 쉽다)
       if (pv && pv.v.feetDown) {
         const up = Object.keys(votes).map((k) => votes[k]).filter((x) => !x.v.feetDown && x.v.conf >= 0.8).sort((a, b) => b.w - a.w)[0];
         if (up) pv = up;
       }
-      // 공: 어디에 닿았는지는 가운데 장면의 공으로만 정한다. 떨어지는 공은 1장면(1/30초)에 몸 높이의 10%쯤 움직여서
-      //     앞뒤 장면의 공은 위치가 어긋난다 → 앞뒤 장면 공은 '땅에 닿았나'만 본다.
-      const ball = ctr && ctr.ball ? toBall(ctr.ball) : null;
-      let bv = cp && ball ? byBall(cp, ball) : null;
-      if (cp && (!bv || bv.s !== 'ground')) {
+      // 공: 어디에 닿았는지는 가운데 장면의 공으로만 정한다. 다른 장면의 공은 '땅에 닿았나'만 본다.
+      const ctrPose = ctr ? toPx(ctr.pose) : null;
+      const ball = pick(ctr);
+      let bv = (ctrPose || cp) && ball ? byBall(ctrPose || cp, ball) : null;
+      if (!bv || bv.s !== 'ground') {
         frs.forEach((f) => {
-          if (f === ctr || !f.ball || (bv && bv.s === 'ground')) return;
-          const nb = byBall(cp, toBall(f.ball));
-          if (nb && nb.s === 'ground' && (!bv || bv.s !== 'left' && bv.s !== 'right' || f.t > o.t)) bv = Object.assign({}, nb, { conf: 0.8 });
+          const fb = f === ctr ? null : pick(f), fp = toPx(f.pose) || cp;
+          if (!fb || !fp || (bv && bv.s === 'ground')) return;
+          const nb = byBall(fp, fb);
+          if (nb && nb.s === 'ground' && (!bv || bv.s !== 'left' && bv.s !== 'right' || f.t > tc)) bv = Object.assign({}, nb, { conf: 0.8 });
         });
       }
-      const ballAny = ball || (bv && bv.s === 'ground');
-      let res = null, confirmed = false;
-      if (bv && pv) {
-        // 공이 땅 근처(발이 공 아래 없음) 또는 몸에서 멀리 또렷이 보임 → 공을 믿는다(헛발질하는 다리에 속지 않게)
-        if ((bv.s === 'ground' || bv.s === 'none') && (!ball || ball.score >= 0.35)) { res = bv; confirmed = true; }
-        else if (pv.v.feetDown || bv.s === pv.v.s || bv.conf >= 0.95) { res = bv; confirmed = true; }
-        else res = pv.v;
-      } else if (pv) {
-        res = pv.v;
-        confirmed = !pv.v.feetDown;
-      } else if (bv) {
-        res = bv; confirmed = true;
-      } else {
-        res = { s: 'unknown', foot: null };
+      const feetDown = !!(pv && pv.v.feetDown);
+      const hB = F.h == null ? null : F.h - rN; // 닿은 순간 공 아래쪽 높이(땅에서, 키 기준)
+      const ballOk = !ball || ball.score >= 0.35;
+      const side = (v) => (v && (v.s === 'left' || v.s === 'right' || v.s === 'thigh') ? v : null);
+      const bvLeg = !!side(bv);
+      const nx = onsets.find((q, k) => k > oi && q.echoOf == null && !q.weak && !q.virtual); // 다음 '또렷한' 소리(메아리·작은 소리 빼고)
+      const gNext = nx ? nx.t - o.t : Infinity;
+      const rhythmDrop = I0 ? gNext < I0 * 0.62 || gNext > I0 * 1.6 : true;
+      const ballFar = !!ball && ballOk && (!bv || bv.s === 'none'); // 닿는 장면에서 공이 몸에서 먼 곳에 보였다
+      // 닿은 시각 앞뒤 0.1초에 본 공(떠 있는 장면 포함)이 모두 몸에서 키만큼 넘게 떨어져 있었나 / 디딘 발보다 낮은 곳(땅)에 있었나
+      const nearObs = fObs.filter((q) => Math.abs(q.t - tc) <= 0.1);
+      const awaySeen = nearObs.length > 0 && nearObs.every((q) => q.dx != null && q.dx > 1.0);
+      const lowSeen = nearObs.some((q) => q.h - rN < -0.05);
+      let res = null, confirmed = false, sure = false, why = '', high = false;
+      if (F.state === 'echo') { res = { s: 'none', foot: null }; confirmed = true; sure = true; why = 'echo'; } // 메아리 쌍에서 진 쪽
+      else if (F.state === 'free') { res = { s: 'none', foot: null }; confirmed = true; sure = true; why = 'free'; } // 공이 그대로 날아가는 중 = 공 소리가 아님
+      else if (bv && bv.s === 'none' && ballOk && F.state !== 'break') { res = bv; confirmed = true; sure = true; why = 'ball-far'; }
+      else if (bv && bv.s === 'ground' && ballOk) { res = bv; confirmed = true; sure = true; why = 'ball-ground'; }
+      // 닿는 장면의 공이 몸에서 키만큼 넘게 떨어져 있었다 = 아이가 찬 것이 아니다. 길이 꺾였으면 땅(또는 벽)에 튄 것, 아니면 다른 소리
+      else if ((ballFar && ball.dx != null && ball.dx > 1.0) || (awaySeen && !bvLeg)) { res = { s: F.state === 'break' || lowSeen ? 'ground' : 'none', foot: null }; confirmed = true; sure = true; why = 'ball-away'; }
+      // 공이 디딘 발보다 낮은 곳까지 내려갔다 = 땅에 닿았다(발등으로 받은 공은 땅보다 위에 있다)
+      else if (lowSeen && !bvLeg && F.state === 'break') { res = { s: 'ground', foot: null }; confirmed = true; sure = true; why = 'path-under'; }
+      // 공이 가슴보다 높은 곳(키의 80% 위)에 있었다 = 발·허벅지로는 닿을 수 없다. 머리·가슴 옆에 공이 보인 게 아니면 터치로 확정하지 않는다
+      else if (hB != null && hB >= 0.8 && !(bv && (bv.s === 'head' || bv.s === 'chest'))) { res = { s: 'unknown', foot: null }; why = 'path-high'; high = true; }
+      else if (ballFar && F.state !== 'break' && hB != null && hB >= 0.5) { res = { s: 'none', foot: null }; confirmed = true; sure = true; why = 'ball-away'; }
+      else if (F.state === 'break' && (hB != null || !feetDown)) {
+        // 길이 꺾였다 = 무언가에 닿았다. 땅인지 몸인지는 닿은 높이로: 공 아래쪽이 땅에 붙었으면 땅,
+        // 발등 높이(키의 4.5~9%)면 발이 들렸는지·공이 발 옆에 보였는지로 가른다.
+        // (닿은 높이를 못 구했으면: 발이 들려 있을 때만 터치로 확정하고, 두 발이 땅에 있으면 아래의 몸·공 판단으로 넘긴다)
+        // 땅 판정은 엄격하게(진짜 터치를 땅으로 보면 연속이 둘로 쪼개져 크게 틀린다): 높이가 낮고, 거기에
+        // [두 발이 땅에 있다 / 박자가 끊겼다(바로 또 튀거나 한참 쉼) / 땅 근처에서 공이 보였다] 중 하나가 겹쳐야 땅.
+        // 땅에 튄 공은 힘이 줄어 들어올 때보다 느리게 올라간다(발로 찬 공은 보통 그만큼 다시 올려 보낸다)
+        const weakRebound = F.vin != null && F.vout != null && F.vin < -1.5 && F.vout < -F.vin * 0.78;
+        const lowHit = hB != null && !bvLeg && (hB < 0.075 || (hB < 0.11 && (feetDown || (bv && bv.s === 'ground')))) && (feetDown || rhythmDrop || weakRebound || (bv && bv.s === 'ground'));
+        if (lowHit) { res = { s: 'ground', foot: null }; why = 'path-ground'; }
+        else { res = side(pv && pv.v) || side(bv) || { s: 'unknown', foot: null }; why = 'path-body'; }
+        // 닿은 높이는 ±10%쯤 흔들린다 → 발등 높이(15% 아래)인데 공이 다리 옆에 보이지도 않았으면 '확실'까지는 아니다(바로 또 튀면 땅으로 바꾼다)
+        confirmed = true; sure = lowHit || bvLeg || (hB == null ? !rhythmDrop : hB >= 0.15);
       }
-      events.push({ t: o.t, s: res.s, foot: res.foot || null, weak: !!o.weak, virtual: !!o.virtual, snr: o.snr, confirmed, p: cp, ball, ballAny: !!ballAny });
-      if (opts.debug) opts.debug.push({ t: +o.t.toFixed(3), s: res.s, foot: res.foot, weak: !!o.weak, snr: o.snr, decay: o.decay, confirmed, pose: pv ? pv.v.s : '-', ball: bv ? bv.s : ball ? 'far' : '-' });
+      // 꺾였는지는 모르지만(공이 덜 보임) 공이 땅 높이로 내려온 것은 안다: 두 발이 땅에 있거나 박자가 끊겼으면(바로 또 튀거나 한참 쉼) 땅
+      else if (hB != null && hB < 0.04 && !bvLeg && (feetDown || rhythmDrop)) { res = { s: 'ground', foot: null }; confirmed = true; sure = true; why = 'path-low'; }
+      else if (bvLeg && (!pv || pv.v.feetDown || bv.s === pv.v.s || bv.conf >= 0.95)) { res = bv; confirmed = true; sure = bv.conf >= 0.95; why = 'ball-body'; }
+      else if (bv && (bv.s === 'head' || bv.s === 'chest')) {
+        // 공은 찰 때마다 가슴·머리 높이를 지나간다 → 그 높이에 공이 보였다는 것만으로는 닿았다고 못 한다(박자로 한 번 더 거른다)
+        if (pv && !pv.v.feetDown) { res = pv.v; confirmed = true; why = 'pose'; }
+        else { res = bv; confirmed = false; why = 'ball-upper'; }
+      }
+      // 두 발이 땅에 있는데 공은 공중(키의 11% 넘게 떠 있음)에 있었다 = 땅에 튄 것은 아니다. 발소리이거나, 몸 점이 흔들린 터치 → 박자로 가른다
+      else if (feetDown && hB != null && hB >= 0.11) { res = { s: 'unknown', foot: null }; why = 'path-air'; }
+      else if (pv) { res = pv.v; confirmed = !pv.v.feetDown; why = 'pose'; }
+      else if (bv) { res = bv; confirmed = true; why = 'ball'; }
+      else { res = { s: 'unknown', foot: null }; why = 'sound'; }
+      events.push({ t: o.t, tc, s: res.s, foot: res.foot || null, weak: !!o.weak, virtual: !!o.virtual, snr: o.snr, confirmed, sure, why, high, hB, leg: bvLeg, echoOf: o.echoOf == null ? null : o.echoOf, bounce: F.state === 'break', p: ctrPose || cp, ball, ballAny: !!(ball || F.h != null) });
+      if (opts.debug) opts.debug.push({ t: +o.t.toFixed(3), s: res.s, foot: res.foot, weak: !!o.weak, snr: o.snr, confirmed, sure, why, pose: pv ? pv.v.s : '-', ball: bv ? bv.s : ball ? 'far' : '-', hs: hB == null ? [] : [+hB.toFixed(2)], vr: F.vin != null && F.vout != null ? [+F.vin.toFixed(1), +F.vout.toFixed(1)] : null, free: F.state, tau: +(tc - o.t).toFixed(3), echoOf: o.echoOf == null ? undefined : o.echoOf });
+    });
+    // 메아리 쌍(공의 길로 가르지 못한 것): 앞 소리가 닿은 것으로 보이면 뒤 소리는 메아리로 뺀다.
+    // 뒤 소리에만 확실한 증거(땅에 닿은 공이 보임 등)가 있으면 그대로 둔다.
+    events.forEach((e) => {
+      if (e.echoOf == null || e.s === 'none') return;
+      const a = events.find((x) => x !== e && Math.abs(x.t - e.echoOf) < 0.02);
+      if (!a || a.s === 'none') return;
+      if (e.sure && (e.why === 'ball-ground' || e.why === 'path-ground')) return;
+      if (!a.confirmed && e.confirmed && !a.sure) { a.s = 'none'; a.why += '+echo-first'; return; }
+      e.s = 'none'; e.why += '+echo';
     });
 
     // 박자로 거르기
@@ -889,7 +1372,7 @@
       for (let i = 1; i < tt.length; i++) { const d = tt[i].t - tt[i - 1].t; if (d >= 0.22 && d <= 1.3) iv.push(d); }
       return iv.length >= 3 ? median(iv) : null;
     })();
-    let ev = events.filter((e) => e.s !== 'none' && !(e.weak && (!e.confirmed || e.s === 'ground'))); // 작은 소리는 몸·공으로 확인된 터치만
+    let ev = events.filter((e) => e.s !== 'none' && !(e.weak && (!e.confirmed || (e.s === 'ground' && !e.sure)))); // 작은 소리는 몸·공으로 확인된 것만
     if (interval) {
       const isT = (e) => e.s !== 'ground';
       const nb = (list, i, d) => { for (let j = i + d; j >= 0 && j < list.length; j += d) if (isT(list[j])) return list[j]; return null; };
@@ -897,11 +1380,12 @@
       // ① 확인 안 된 것(두 발이 땅에 있음)과 머리·가슴(공이 가슴 높이를 지날 때 난 발소리와 헷갈림):
       //    앞뒤 터치 사이에 끼어 있고, 빼도 간격이 자연스러우면 잡음
       ev = ev.filter((e, i) => {
-        if (e.confirmed && e.s !== 'head' && e.s !== 'chest') return true;
+        if (e.sure || (e.confirmed && e.s !== 'head' && e.s !== 'chest')) return true;
         const a = nb(ev, i, -1), b = nb(ev, i, 1);
         if (!a || !b) return true;
         const g1 = e.t - a.t, g2 = b.t - e.t;
         if (g1 + g2 <= interval * 1.6 && g1 <= interval * 1.3 && g2 <= interval * 1.3) return false;
+        if (e.high && g1 + g2 <= interval * 2.3) return false; // 공이 머리 위에 있을 때 난 소리 = 길게 찬 공이 떠 있는 동안의 잡음
         return true;
       });
       // ② '땅'으로 보였지만 앞뒤 터치와 박자가 딱 맞고 소리도 터치만큼 크면 → 터치(몸 점이 흔들려 발이 안 들려 보인 것)
@@ -924,7 +1408,7 @@
       for (let guard = 0; guard < 200; guard++) {
         let worst = -1, ws = Infinity;
         ev.forEach((e, i) => {
-          if (!isT(e) || e.ball) return;
+          if (!isT(e) || e.ball || e.sure) return;
           const a = nb(ev, i, -1), b = nb(ev, i, 1);
           if (!a || !b) return;
           const g1 = e.t - a.t, g2 = b.t - e.t;
@@ -940,17 +1424,25 @@
       //    그 소리는 공을 차 올린 게 아니라 공이 땅에 튄 것(헛발질하는 다리에 속기 쉬움). 공으로 발 위가 확인된 것은 그대로.
       for (let i = 1; i + 1 < ev.length; i++) {
         const e = ev[i];
-        if (!isT(e) || (e.ball && e.confirmed)) continue;
+        if (!isT(e) || (e.leg && e.confirmed) || e.sure) continue;
+        if (e.hB != null && e.hB >= 0.15) continue; // 공이 땅보다 높이 있었다 → 땅에 튄 것이 아니다
+        if (ev[i + 1].weak || ev[i + 1].echoOf != null) continue; // 바로 뒤 소리가 작은 소리·메아리면 '또 튄 소리'로 보지 않는다
         const a = nb(ev, i, -1);
         const gPrev = a ? e.t - a.t : Infinity, gNext = ev[i + 1].t - e.t;
-        if (gNext < interval * 0.62 && gPrev >= interval * 0.75 && !(ev[i + 1].ball && ev[i + 1].confirmed && isT(ev[i + 1]) && ev[i + 1].snr >= e.snr)) {
+        if (gNext < interval * 0.62 && gPrev >= interval * 0.75 && !(isT(ev[i + 1]) && (ev[i + 1].sure || (ev[i + 1].leg && ev[i + 1].confirmed)) && ev[i + 1].snr >= e.snr)) {
           e.s = 'ground'; e.foot = null;
           // 이어지는 짧은 튐들도 땅
-          for (let j = i + 1; j < ev.length && ev[j].t - ev[j - 1].t < interval * 0.62 && !(ev[j].ball && ev[j].confirmed); j++) { ev[j].s = 'ground'; ev[j].foot = null; }
+          for (let j = i + 1; j < ev.length && ev[j].t - ev[j - 1].t < interval * 0.62 && !(ev[j].leg && ev[j].confirmed) && !(ev[j].sure && isT(ev[j])); j++) { ev[j].s = 'ground'; ev[j].foot = null; }
         }
       }
     }
 
+    // 혼자 떨어진 소리 1개(앞뒤 1.8초 안에 다른 터치가 없음)가 공으로 확인되지 않았으면 뺀다
+    // (리프팅이 끝난 뒤 공이 멀리 떨어지는 소리, 공을 주우러 가는 발소리 등). 다른 터치가 4개 이상 있을 때만.
+    {
+      const tt = ev.filter((e) => e.s !== 'ground');
+      if (tt.length >= 5) ev = ev.filter((e) => e.s === 'ground' || e.sure || tt.some((q) => q !== e && Math.abs(q.t - e.t) <= 1.8));
+    }
     // 연속 나누기
     const touches = [], grounds = [], runs = [];
     let cur = null;
@@ -977,7 +1469,7 @@
         else if (p[L.lHip] && p[L.rHip]) q = mid(p[L.lHip], p[L.rHip]);
         if (q) { x = q.x; y = q.y; }
       }
-      const tc = { t: e.t, surface: e.s, foot: e.foot, x, y, p, hasBall: !!e.ball, weak: e.weak };
+      const tc = { t: e.t, surface: e.s, foot: e.foot, x, y, p, hasBall: !!e.ballAny, sure: !!e.sure, weak: e.weak };
       touches.push(tc);
       if (!cur) cur = { touches: [] };
       cur.touches.push(tc);
@@ -994,6 +1486,7 @@
       }
     });
     touches.forEach((tc) => { tc.run = runs.findIndex((r) => r.touches.indexOf(tc) >= 0); });
+    footOnly(touches, (tc) => tc.p, groundY, Hb, strong);
 
     const count = runs.length ? Math.max.apply(null, runs.map((r) => r.count)) : 0;
     const bestRunIdx = runs.findIndex((r) => r.count === count);
@@ -1002,11 +1495,11 @@
       let c = 0;
       r.touches.forEach((tc) => { if (tc.surface === weak) { c++; weakCount = Math.max(weakCount, c); } else c = 0; });
     });
-    const surfaces = { left: 0, right: 0, thigh: 0, head: 0, chest: 0, unknown: 0 };
+    const surfaces = { left: 0, right: 0 };
     touches.forEach((tc) => { surfaces[tc.surface] = (surfaces[tc.surface] || 0) + 1; });
 
     // 자세 점검(공 높이는 소리 방식에서 잴 수 없어서 빠짐)
-    const posed = touches.filter((tc) => tc.p).map((tc) => ({ p: tc.p, surface: tc.surface }));
+    const posed = touches.filter((tc) => tc.p).map((tc) => ({ p: tc.p, surface: tc.detail }));
     const drifts = [], intervals = [];
     runs.forEach((r) => {
       for (let k = 0; k + 1 < r.touches.length; k++) {
@@ -1019,17 +1512,19 @@
 
     const poseSeenRatio = touches.length ? touches.filter((tc) => tc.p).length / touches.length : 0;
     const ballSeenRatio = touches.length ? touches.filter((tc) => tc.hasBall).length / touches.length : 0;
-    const unknownShare = touches.length ? (surfaces.unknown || 0) / touches.length : 1;
+    // 믿을 만한 정도: 닿은 순간의 몸이 보였나 + 공(닿는 장면·날아간 길)으로 확인된 터치가 얼마나 되나
+    const unknownShare = touches.length ? touches.filter((tc) => tc.detail === 'unknown').length / touches.length : 1;
+    const sureShare = touches.length ? touches.filter((tc) => tc.sure).length / touches.length : 0;
     let confidence = 'high';
     if (!touches.length || poseSeenRatio < 0.5 || unknownShare > 0.4) confidence = 'low';
-    else if (poseSeenRatio < 0.8 || unknownShare > 0.15) confidence = 'mid';
+    else if (poseSeenRatio < 0.8 || unknownShare > 0.15 || sureShare < 0.3) confidence = 'mid';
 
     return {
       count,
       totalTouches: touches.length,
       runs: runs.map((r) => ({ count: r.count, start: r.start, end: r.end, dropT: r.dropT, endReason: r.endReason, touches: r.touches.map((tc) => touches.indexOf(tc)) })),
       bestRun: bestRunIdx,
-      touches: touches.map((tc) => ({ t: tc.t, surface: tc.surface, foot: tc.foot, x: tc.x / W, y: tc.y / H, run: tc.run, label: KO[tc.surface] })),
+      touches: touches.map((tc) => ({ t: tc.t, surface: tc.surface, foot: tc.foot, detail: tc.detail, x: tc.x / W, y: tc.y / H, run: tc.run, label: KO[tc.surface] })),
       grounds: grounds.map((g) => ({ t: g.t, x: g.x / W })),
       catches: [],
       surfaces,
@@ -1044,9 +1539,9 @@
       poseSeenRatio,
       poseFrames,
       timeline: (input.env || []).map((e) => ({ t: e.t, y: e.y })),
-      meta: { fps: input.fps || 30, bodyH: Hb / H, groundY: groundY / H, dir, ballR: ballR / W, duration: dur, mode: 'sound', interval, sounds: onsets.length },
+      meta: { fps: input.fps || 30, bodyH: Hb / H, groundY: groundY / H, dir, ballR: ballR / W, duration: dur, mode: 'sound', interval, sounds: onsets.length, lag, lagKnown, gravity: flight ? flight.G / Gn0 : null, breaks: flight ? flight.breaks : 0, movingCam, sureShare, airSeen: airObs.length, airFrames: air.length, silent: silentT },
     };
   }
 
-  HT.liftAnalyzer = { analyze, analyzeTouches, SURFACE_KO: KO };
+  HT.liftAnalyzer = { analyze, analyzeTouches, framePlan, SURFACE_KO: KO };
 })();

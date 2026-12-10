@@ -117,7 +117,7 @@
 
     // 영상 올리기(큰 버튼 하나)
     root.appendChild(h('div', { class: 'card' },
-      h('div', { class: 'card-row' }, iconBox('video'), h('div', { class: 'grow' }, h('h2', null, '우리 아이 영상 분석하기'), h('p', { class: 'muted' }, '찍어 둔 리프팅 영상을 올리면 몸 움직임과 공을 따라가며 세어 줘요'))),
+      h('div', { class: 'card-row' }, iconBox('video'), h('div', { class: 'grow' }, h('h2', null, '우리 아이 영상 분석하기'), h('p', { class: 'muted' }, '찍어 둔 리프팅 영상을 올리면 공 차는 소리와 몸 움직임으로 세어 줘요'))),
       window.HT_ARTIFACT ? h('div', { class: 'example-note lf-artifact-note' }, h('span', { html: HT.icon('info', 18) }), h('span', null, '이 미리보기 링크에서는 시범 영상만 돼요. 실제 영상 분석은 공개 주소나 컴퓨터 시범판에서 돼요')) : null,
       h('button', { class: 'btn btn-primary btn-block btn-lg', type: 'button', on: { click: startUpload } }, h('span', { html: HT.icon('upload', 20) }), '영상 올리기'),
       h('p', { class: 'muted small' }, '영상은 이 기기 안에서만 분석해요. 어디에도 보내거나 저장하지 않아요.')
@@ -233,7 +233,7 @@
     const result = h('div', { class: 'stack lf-result' });
 
     root.appendChild(h('div', { class: 'card lf-stage-card' }, h('div', { class: 'lf-stage-wrap' }, stage), controls, timeline, h('div', { class: 'row-between' }, h('span', { class: 'muted small lf-legend' },
-      h('i', { class: 'lf-lg lf-lg-foot' }), '발 ', h('i', { class: 'lf-lg lf-lg-thigh' }), '허벅지 ', h('i', { class: 'lf-lg lf-lg-drop' }), '떨어짐'), skip)));
+      h('i', { class: 'lf-lg lf-lg-foot' }), '오른발 ', h('i', { class: 'lf-lg lf-lg-thigh' }), '왼발 ', h('i', { class: 'lf-lg lf-lg-drop' }), '떨어짐'), skip)));
     root.appendChild(result);
     S.video = video;
     return { stage, canvas, video, countNum, countBox, bestNum, status, playBtn, speedSeg, ptsBtn, timeline, skip, result };
@@ -406,7 +406,7 @@
       c.stroke();
       // 터치 점
       touches.forEach((tc) => {
-        c.fillStyle = tc.surface === 'thigh' ? C.navy : tc.surface === 'head' || tc.surface === 'chest' ? C.ochre : C.orange;
+        c.fillStyle = tc.surface === 'left' ? C.navy : C.orange; // 오른발 주황 · 왼발 곤색
         c.strokeStyle = C.navy;
         c.lineWidth = 1 * dpr;
         c.beginPath(); c.arc(X(tc.t), th - 9 * dpr, 3.6 * dpr, 0, Math.PI * 2); c.fill(); c.stroke();
@@ -648,7 +648,7 @@
     // 3) 고칠 점 — 아이에게는 하나만. 두 번째는 부모님용 자세히 보기에 '다음에 볼 것'으로
     const fixCard = h('div', { class: 'card lf-fix-card' }, h('span', { class: 'lf-kicker' }, '이것만 바꿔 봐요'));
     if (!res.fixes.length) {
-      fixCard.appendChild(h('p', null, '고칠 점이 거의 없어요! 다음엔 허벅지와 발을 섞어서, 약한 발로도 도전해 봐요.'));
+      fixCard.appendChild(h('p', null, '고칠 점이 거의 없어요! 다음엔 약한 발로도 도전해 봐요.'));
     } else {
       const fx = res.fixes[0];
       fixCard.appendChild(h('div', { class: 'lf-fix' },
@@ -674,23 +674,23 @@
   }
 
   function surfaceBars(res) {
-    const order = ['right', 'left', 'thigh', 'head', 'chest', 'unknown'];
+    const order = ['right', 'left']; // 닿은 곳은 왼발·오른발로만 센다(2026-12-10)
     const s = res.surfaces;
     const max = Math.max(1, ...order.map((k) => s[k] || 0));
     const rows = order.filter((k) => k === 'right' || k === 'left' || s[k] > 0).map((k) =>
       h('div', { class: 'lf-surf-row' },
         h('span', { class: 'lf-surf-label' }, KO[k] + (k === res.strongFoot ? '' : (k === 'left' || k === 'right') ? ' (약한 발)' : '')),
-        h('span', { class: 'lf-surf-track' }, h('span', { class: 'lf-surf-bar' + (k === 'thigh' ? ' thigh' : ''), style: { width: ((s[k] || 0) / max * 100).toFixed(0) + '%' } })),
+        h('span', { class: 'lf-surf-track' }, h('span', { class: 'lf-surf-bar' + (k === 'left' ? ' thigh' : ''), style: { width: ((s[k] || 0) / max * 100).toFixed(0) + '%' } })),
         h('span', { class: 'lf-surf-num num' }, String(s[k] || 0))));
     return h('div', { class: 'lf-surfaces', 'aria-label': '닿은 곳별 터치 수' }, rows);
   }
 
-  /** 가장 긴 연속의 터치 순서: 1 오른발 · 2 왼발 · 3 허벅지 … (누르면 그 장면으로) */
+  /** 가장 긴 연속의 터치 순서: 1 오른발 · 2 왼발 … (누르면 그 장면으로) */
   function touchSeq(res) {
     const run = res.runs[res.bestRun];
     const list = (run && run.touches ? run.touches.map((k) => res.touches[k]) : res.touches).filter(Boolean);
     if (!list.length) return null;
-    const cls = (sf) => (sf === 'thigh' ? 'thigh' : sf === 'head' || sf === 'chest' ? 'upper' : sf === 'unknown' ? 'unknown' : 'foot');
+    const cls = (sf) => (sf === 'left' ? 'thigh' : 'foot'); // 왼발 = 곤색 번호, 오른발 = 주황 번호
     return h('div', { class: 'lf-touch-seq' },
       h('p', { class: 'small muted' }, '가장 긴 연속, 터치 순서예요. 누르면 그 장면을 보여 줘요'),
       h('div', { class: 'lf-touch-strip', role: 'list', 'aria-label': '터치 순서' },
@@ -768,7 +768,7 @@
       count,
       weakCount: Math.min(res.weakCount, count),
       score: res.score,
-      surfaces: { left: res.surfaces.left, right: res.surfaces.right, thigh: res.surfaces.thigh, head: res.surfaces.head, chest: res.surfaces.chest },
+      surfaces: { left: res.surfaces.left, right: res.surfaces.right },
       source: S.source || 'demo',
       appCount: res.count,
       praise: res.good ? shortText(res.good) : '끝까지 해 본 것만으로도 멋져요',
@@ -1068,8 +1068,31 @@
       if (sound && sound.onsets.filter((o) => !o.weak).length >= 2) {
         found.textContent = '공 소리 ' + sound.onsets.length + '번을 찾았어요';
         let fi = 0;
-        const mt = await HT.pose.analyzeMoments(file, sound.onsets.map((o) => o.t), {
-          model: 'lite', // 순간 장면만 보니 가벼운 모델로도 발·허벅지가 들렸는지는 충분히 보인다(속도 우선)
+        // 두 번에 나눠 본다: ① 떠 있는 공(포물선) → 소리가 화면보다 얼마나 늦는지 구함 → ② 그 시각에 맞춘 닿는 장면
+        const FP = HT.liftAnalyzer.framePlan;
+        const aopt = { strongFoot: HT.profile.get().strongFoot, heightM: heightForAge(HT.profile.get().age) };
+        let onsets = sound.onsets.slice().sort((a, b) => a.t - b.t);
+        const plan = {
+          n: onsets.length,
+          contactCount: FP.contactCount(onsets.length),
+          air: (dur) => FP.air(onsets.map((o) => o.t), dur, sound.interval),
+          contact: (air, size) => {
+            let lag = null;
+            try {
+              const pre = HT.liftAnalyzer.analyzeTouches(Object.assign({ fps: 30, onsets, moments: [], air, env: sound.env, interval: sound.interval }, size), aopt).meta;
+              if (pre.lagKnown) lag = pre.lag;
+              // 소리는 안 들렸지만 공의 길이 위로 꺾인 곳(목소리에 묻힌 터치 등)도 닿는 장면을 본다
+              if (pre.silent && pre.silent.length) {
+                onsets = onsets.concat(pre.silent.map((t) => ({ t, snr: 0, weak: true, virtual: true, silent: true }))).sort((a, b) => a.t - b.t);
+                plan.n = onsets.length;
+              }
+            } catch (e) {}
+            aopt.lag0 = lag;
+            return FP.contact(onsets, lag);
+          },
+        };
+        const mt = await HT.pose.analyzeMoments(file, plan, {
+          model: 'lite', // 순간 장면만 보니 가벼운 모델로도 어느 발이 들렸는지는 충분히 보인다(속도 우선)
           maxSeconds: MAX_SEC,
           signal: S.abort.signal,
           onStatus: (s) => { if (!stale()) msg.textContent = s; },
@@ -1079,7 +1102,7 @@
             if (fr.pose) poseN++;
             if (fr.ball) ballN++;
             fi = i + 1;
-            msg.textContent = '공이 닿은 순간의 몸을 보고 있어요';
+            msg.textContent = fr.air ? '떠 있는 공을 보고 있어요' : '공이 닿은 순간의 몸을 보고 있어요';
             found.textContent = '공 소리 ' + sound.onsets.length + '번 · ' + fi + ' / ' + n + ' 장면 · 몸 점 ' + poseN + ' · 공 ' + ballN;
             preview(fr, cvs);
           },
@@ -1087,8 +1110,8 @@
         if (stale()) return;
         const res = HT.liftAnalyzer.analyzeTouches({
           width: mt.width, height: mt.height, duration: mt.duration, fps: 30,
-          onsets: sound.onsets, moments: mt.moments, env: sound.env, interval: sound.interval,
-        }, { strongFoot: HT.profile.get().strongFoot });
+          onsets, moments: mt.moments, air: mt.air, env: sound.env, interval: sound.interval,
+        }, aopt);
         if (res.totalTouches) {
           finishVideo(ui, over, momentsTrack(mt), res);
           return;
@@ -1178,6 +1201,12 @@
     });
   }
 
+  /** 나이 → 대략의 키(m). 공이 떨어지는 빠르기(중력)를 화면 크기로 바꿀 때 쓴다. 조금 틀려도 분석이 스스로 맞춘다. */
+  function heightForAge(age) {
+    const a = Math.max(5, Math.min(15, +age || 9));
+    return 1.09 + (a - 5) * 0.058; // 5살 1.09m … 9살 1.32m … 13살 1.55m
+  }
+
   /** 소리 방식 결과를 재생기에 넣을 수 있게: 30장면/초 틀에, 닿은 순간 앞뒤 0.12초 동안 그 순간의 몸 점을 보여 준다 */
   function momentsTrack(mt) {
     const fps = 30;
@@ -1185,7 +1214,7 @@
     const frames = [];
     for (let i = 0; i < n; i++) frames.push({ t: i / fps, pose: null, ball: null });
     const near = new Array(n).fill(Infinity);
-    mt.moments.forEach((m) => m.frames.forEach((f) => {
+    mt.moments.concat([{ frames: mt.air || [] }]).forEach((m) => m.frames.forEach((f) => {
       if (!f.pose && !f.ball) return;
       const c = Math.round(f.t * fps);
       for (let i = Math.max(0, c - 4); i <= Math.min(n - 1, c + 4); i++) {
@@ -1194,6 +1223,7 @@
       }
       if (f.ball && c >= 0 && c < n) frames[c].ball = f.ball;
     }));
+    (mt.air || []).forEach((a) => { const c = Math.round(a.t * fps); if (a.ball && c >= 0 && c < n && !frames[c].ball) frames[c].ball = a.ball; });
     return { fps, width: mt.width, height: mt.height, duration: mt.duration, frames, snapshot: mt.snapshot, truncated: mt.truncated, source: 'moments', sound: true };
   }
 

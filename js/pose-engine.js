@@ -477,8 +477,10 @@
     return Object.assign(out, { width: canvas.width, height: canvas.height, duration: opts.duration || 5, source: 'frames' });
   }
 
-  /** 닿은 순간 장면 한 장에서 공 찾기: 몸 전체를 감싸게 잘라 크게 → 못 찾으면 아랫몸만 더 크게 → 몸이 없으면 화면 전체 */
-  function ballAt(det, canvas, pose, crop, cropCtx) {
+  /** 장면 한 장에서 공 찾기: 몸 전체를 감싸게 잘라 크게 → 못 찾으면 아랫몸만 더 크게 → 몸이 없으면 화면 전체.
+   *  up = 머리 위로 얼마나 더 볼지(키 기준). 닿는 순간은 0.35, 공이 떠 있는 장면은 0.9.
+   *  → { x, y, r, score, src, balls:[후보 최대 3개] } | null  (후보를 여러 개 주는 까닭: 바닥에 놓인 다른 공을 분석 쪽에서 걸러 내려고) */
+  function ballAt(det, canvas, pose, crop, cropCtx, up) {
     const cw = canvas.width, ch = canvas.height;
     const cands = [];
     const run = (x, y, s) => {
@@ -493,25 +495,31 @@
       const foot = Math.max(pose[29].y, pose[30].y, pose[31] ? pose[31].y : 0, pose[32] ? pose[32].y : 0) * ch;
       Hb = Math.max(ch * 0.15, (foot - pose[0].y * ch) * 1.1);
       const x0 = Math.min.apply(null, xs) - Hb * 0.3, x1 = Math.max.apply(null, xs) + Hb * 0.3;
-      const y0 = pose[0].y * ch - Hb * 0.35, y1 = foot + Hb * 0.06;
+      const y0 = pose[0].y * ch - Hb * (up || 0.35), y1 = foot + Hb * 0.06;
       const s = Math.max(x1 - x0, y1 - y0);
-      run((x0 + x1) / 2 - s / 2, (y0 + y1) / 2 - s / 2, s);
-      if (!cands.length && pose[23] && pose[24]) {
+      run((x0 + x1) / 2 - s / 2, y1 - s, s);
+      if (!cands.length && pose[23] && pose[24] && !(up > 0.5)) {
         const hipY = ((pose[23].y + pose[24].y) / 2) * ch, hipX = ((pose[23].x + pose[24].x) / 2) * cw;
         const s2 = Math.max(foot - hipY, ch * 0.15) * 1.8;
         run(hipX - s2 / 2, hipY - s2 * 0.35, s2);
       }
+      if (!cands.length && up > 0.5) { try { (det.detect(canvas).detections || []).forEach((d) => cands.push(toBall(d, 0, 0, 1, 1))); } catch (e) {} }
     } else {
       try { (det.detect(canvas).detections || []).forEach((d) => cands.push(toBall(d, 0, 0, 1, 1))); } catch (e) {}
     }
     const rr = Hb * 0.075; // 공 반지름 ≈ 키의 7.5%
     const ok = cands.filter((c) => c.r > rr * 0.35 && c.r < rr * 2.6).sort((a, b) => b.score - a.score);
-    const b = ok[0];
-    return b ? { x: b.x / cw, y: b.y / ch, r: b.r / cw, score: +b.score.toFixed(2), src: 'det' } : null;
+    const picked = [];
+    ok.forEach((c) => { if (picked.length < 3 && !picked.some((m) => Math.hypot(m.x - c.x, m.y - c.y) < Math.max(m.r, c.r))) picked.push(c); });
+    if (!picked.length) return null;
+    const norm = (b) => ({ x: b.x / cw, y: b.y / ch, r: b.r / cw, score: +b.score.toFixed(2), src: 'det' });
+    const out = norm(picked[0]);
+    out.balls = picked.map(norm);
+    return out;
   }
 
   /** 영상 열기(길이·크기 읽기). analyzeVideo·analyzeMoments 가 같이 쓴다 */
-  async function openVideo(file, maxSec) {
+  async function openVideo(file, maxSec, maxSide) {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     video.muted = true;
@@ -544,7 +552,7 @@
       }
       box.dur = Math.min(isFinite(video.duration) ? video.duration : maxSec, maxSec);
       box.truncated = video.duration > maxSec;
-      const sc = Math.min(1, 720 / Math.max(vw, vh));
+      const sc = Math.min(1, (maxSide || 720) / Math.max(vw, vh));
       box.cw = Math.round(vw * sc);
       box.ch = Math.round(vh * sc);
       return box;
@@ -555,16 +563,20 @@
   }
 
   /**
-   * 리프팅 소리 방식(2026-12-10): 소리로 찾은 순간(times, 초)의 장면만 본다.
-   * 순간마다 가운데·앞·뒤(1/30초) 3장면의 몸 점, 공은 가운데 장면(못 찾으면 뒤 장면).
-   * 순간이 40개를 넘으면 가운데 장면만(몸 점이 안 잡힌 순간만 앞뒤까지).
-   * → { width, height, duration, fps:30, moments:[{ t, frames:[{ t, pose, world, ball }] }], snapshot, truncated }
+   * 리프팅 소리 방식(2026-12-10, 두 번에 나눠 보기): 영상에서 "원하는 시각의 장면"만 골라 본다.
+   *   plan = { n, air(dur) → [초], contact(airFrames, size) → [{ t, m, ball }] }   (HT.liftAnalyzer.framePlan 으로 만든다)
+   *   ① 떠 있는 장면(air): 몸 점 + 공(머리 위 넓게). 떠 있는 공은 느려서 또렷하다 → 분석 쪽에서 포물선을 맞춰
+   *      "어디서 꺾였나 · 소리가 화면보다 얼마나 늦나"를 먼저 구한다.
+   *   ② 닿는 장면(contact): 소리 시각 + 늦음에 맞춘 장면의 몸 점(m = 몇 번째 소리) + 가운데 장면의 공
+   *   각 단계는 시간 순서대로 한 번에 지나간다(영상을 앞으로만 넘기면 훨씬 빠르다).
+   *   opts.dense = true 면(점검용) 모든 장면(1/30초)을 본다 → { frames }
+   * → { width, height, duration, fps:30, moments:[{ frames:[{ t, pose, world, ball, balls }] }], air:[{ t, pose, ball, balls }], snapshot, truncated }
    */
-  async function analyzeMoments(file, times, opts) {
+  async function analyzeMoments(file, plan, opts) {
     opts = opts || {};
     const maxSec = opts.maxSeconds || 60;
     const eng = await prepare({ mode: 'VIDEO', model: opts.model || 'lite', ball: opts.ball !== false }, opts.onStatus);
-    const box = await openVideo(file, maxSec);
+    const box = await openVideo(file, maxSec, opts.maxSide || 1280);
     try {
       const { video, cw, ch, dur } = box;
       const canvas = document.createElement('canvas');
@@ -574,48 +586,57 @@
       const crop = document.createElement('canvas');
       crop.width = crop.height = 320;
       const cropCtx = crop.getContext('2d', { willReadFrequently: true });
-      const list = times.filter((t) => t >= 0 && t <= dur).sort((a, b) => a - b);
-      const dt = 1 / 30;
-      const few = list.length <= 40;
-      const total = list.length * (few ? 3 : 1);
       const tsBase = lastTs + 1000;
-      let done = 0, snap = null;
-      const moments = [];
-      const grab = async (tt, wantBall, pose0) => {
-        if (opts.signal && opts.signal.aborted) { const e = new Error('취소했어요'); e.aborted = true; throw e; }
-        const tc = Math.max(0, Math.min(dur - 0.02, tt));
-        await seek(video, tc);
-        if (box.broken) throw box.broken;
-        ctx.drawImage(video, 0, 0, cw, ch);
-        let pose = null, world = null;
-        try {
-          const res = eng.pose.detectForVideo(canvas, nextTs(tsBase + tc * 1000));
-          if (res && res.landmarks && res.landmarks[0]) {
-            pose = mapPose(res.landmarks[0]);
-            world = res.worldLandmarks && res.worldLandmarks[0] ? mapWorld(res.worldLandmarks[0]) : null;
-          }
-        } catch (e) {}
-        let ball = null;
-        if (wantBall && eng.det) ball = ballAt(eng.det, canvas, pose || pose0, crop, cropCtx);
-        const fr = { t: tt, pose, world, ball };
-        if (!snap && pose) { try { snap = { t: tt, url: canvas.toDataURL('image/jpeg', 0.82), pose }; } catch (e) {} }
+      let snap = null, lastPose = null, done = 0, total = 1;
+      const tick = (fr) => {
         done++;
         if (opts.onFrame) { try { opts.onFrame(fr, canvas, done - 1, total); } catch (e) {} }
         if (opts.onProgress) opts.onProgress(Math.min(1, done / total));
-        await breathe();
-        return fr;
       };
-      for (const t of list) {
-        const c = await grab(t, true, null);
-        const frames = [c];
-        if (few || !c.pose) {
-          // 앞뒤 장면: 몸 점은 늘 보고, 공은 가운데에서 못 찾았을 때 뒤 장면(공이 땅에서 튀어 오르는 때)만 — 공 찾기가 가장 느려서
-          frames.unshift(await grab(t - dt, false, c.pose));
-          frames.push(await grab(t + dt, !c.ball, c.pose));
+      // jobs = [{ t, ball, up }] → 시간 순서로 장면을 보고 job 에 결과(fr)를 붙인다
+      const grab = async (jobs) => {
+        const order = jobs.slice().sort((a, b) => a.t - b.t);
+        for (const job of order) {
+          if (opts.signal && opts.signal.aborted) { const e = new Error('취소했어요'); e.aborted = true; throw e; }
+          const tc = Math.max(0, Math.min(dur - 0.02, job.t));
+          await seek(video, tc);
+          if (box.broken) throw box.broken;
+          ctx.drawImage(video, 0, 0, cw, ch);
+          let pose = null, world = null;
+          try {
+            const res = eng.pose.detectForVideo(canvas, nextTs(tsBase + (done + 1) * 34));
+            if (res && res.landmarks && res.landmarks[0]) {
+              pose = mapPose(res.landmarks[0]);
+              world = res.worldLandmarks && res.worldLandmarks[0] ? mapWorld(res.worldLandmarks[0]) : null;
+            }
+          } catch (e) {}
+          if (pose) lastPose = pose;
+          const ball = job.ball && eng.det ? ballAt(eng.det, canvas, pose || lastPose, crop, cropCtx, job.up || 0.35) : null;
+          job.fr = { t: job.t, pose, world, ball, balls: ball ? ball.balls : [] };
+          if (job.air) job.fr.air = true;
+          if (!snap && pose && !job.air) { try { snap = { t: job.t, url: canvas.toDataURL('image/jpeg', 0.82), pose }; } catch (e) {} }
+          tick(job.fr);
+          await breathe();
         }
-        moments.push({ t, frames });
+        return jobs.map((j) => j.fr);
+      };
+      const size = { width: cw, height: ch, duration: dur };
+      if (opts.dense) {
+        const jobs = [];
+        for (let t = opts.from || 0; t < Math.min(dur, opts.to || dur) - 0.02; t += 1 / 30) jobs.push({ t: +t.toFixed(4), ball: true, up: 1.2, air: true });
+        total = jobs.length;
+        const frames = await grab(jobs);
+        return Object.assign({ fps: 30, frames: frames.map((f) => ({ t: f.t, pose: f.pose, ball: f.ball, balls: f.balls })), source: 'dense' }, size);
       }
-      return { width: cw, height: ch, duration: dur, fps: 30, moments, snapshot: snap, truncated: box.truncated, source: 'moments' };
+      const airJobs = (eng.det && opts.air !== false ? plan.air(dur) : []).map((t) => ({ t, ball: true, up: 1.2, air: true }));
+      total = airJobs.length + (plan.contactCount || plan.n * 3);
+      const air = (await grab(airJobs)).map((f) => ({ t: f.t, pose: f.pose, ball: f.ball, balls: f.balls }));
+      const cJobs = plan.contact(air, size).filter((q) => q.t <= dur);
+      total = airJobs.length + cJobs.length;
+      const moments = [];
+      for (let i = 0; i < plan.n; i++) moments.push({ frames: [] }); // plan.n 은 contact() 안에서 늘 수 있다(소리 없는 닿음)
+      (await grab(cJobs.map((q) => ({ t: q.t, m: q.m, ball: !!q.ball && !!eng.det, up: 0.35 })))).forEach((fr, i) => { if (moments[cJobs[i].m]) moments[cJobs[i].m].frames.push(fr); });
+      return Object.assign({ fps: 30, moments, air, snapshot: snap, truncated: box.truncated, source: 'moments' }, size);
     } finally {
       box.close();
     }

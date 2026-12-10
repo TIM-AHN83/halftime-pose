@@ -179,6 +179,43 @@
       const ref = s[Math.floor(s.length * 0.8)];
       cands = cands.filter((c) => Lt[c.kp] >= ref - (opts.floorDb || 12));
     }
+    /* 메아리(2026-12-10, 실제 영상에서 확인): 건물 벽 앞·체육관에서는 공 소리가 0.1~0.4초 뒤에 한 번 더 들린다.
+       같은 시간 차(D)로 따라오는 '외따로 떨어진 쌍'이 3번 넘게 나오면 메아리가 있는 곳으로 보고, 쌍의 뒤 소리에 echoOf 표시를 한다.
+       (빠른 연속 터치는 D, D, D…로 이어지므로 '긴 간격 - D - 긴 간격' 꼴만 센다. 지우지는 않는다: 진짜인지는 화면이 정한다.)
+       메아리가 본 소리보다 크게 녹음돼 본 소리가 빠진 곳은, D만큼 앞을 느슨한 기준으로 다시 찾아 넣는다(rescued). */
+    let echoDelay = null;
+    (function markEchoes() {
+      const ts = cands.map((c) => at(c.k));
+      const pairs = [];
+      for (let i = 0; i + 1 < cands.length; i++) { const d = ts[i + 1] - ts[i]; if (d >= 0.09 && d <= 0.4) pairs.push({ i, d }); }
+      if (pairs.length < 3) return;
+      let best = [];
+      pairs.forEach((p) => { const grp = pairs.filter((q) => Math.abs(q.d - p.d) <= 0.025); if (grp.length > best.length) best = grp; });
+      const D = medianOf(best.map((q) => q.d));
+      const iso = pairs.filter((q) => {
+        if (Math.abs(q.d - D) > 0.03) return false;
+        const prev = q.i > 0 ? ts[q.i] - ts[q.i - 1] : Infinity, next = q.i + 2 < cands.length ? ts[q.i + 2] - ts[q.i + 1] : Infinity;
+        return prev >= D * 1.6 && next >= D * 1.6;
+      });
+      if (iso.length < 3) return;
+      echoDelay = D;
+      iso.forEach((q) => { cands[q.i + 1].echoOf = cands[q.i].k; cands[q.i].hasEcho = true; });
+      const w = Math.round(0.03 / HOP_S), dk = Math.round(D / HOP_S);
+      const add = [];
+      cands.forEach((c) => {
+        if (c.echoOf != null || c.hasEcho) return;
+        // 본 소리는 메아리보다 '갑자기 커지는 정도'가 크다(실제 영상 4곳 모두). 그보다 약한 것은 발 디디는 소리라 넣지 않는다
+        const found = pick(c.k - dk - w, c.k - dk + w, { on: Math.max(2.5, c.on), snr: 3, broad: 0.4, low: 0, decay: 0.3 })
+          .filter((f) => !cands.some((q) => Math.abs(q.k - f.k) < Math.round(0.07 / HOP_S)) && !add.some((q) => Math.abs(q.k - f.k) < Math.round(0.07 / HOP_S)));
+        if (!found.length) return;
+        found.sort((p, q) => q.on - p.on);
+        add.push(Object.assign(found[0], { weak: true, rescued: true, hasEcho: true }));
+        c.echoOf = found[0].k;
+      });
+      if (add.length) cands = cands.concat(add).sort((p, q) => p.k - q.k);
+    })();
+    const echoes = cands.filter((c) => c.echoOf != null);
+    cands = cands.filter((c) => c.echoOf == null); // 박자 계산·메우기는 메아리를 빼고 한다(맨 끝에 다시 넣음)
     // 박자 메우기
     function typicalInterval(list) {
       const iv = [];
@@ -215,6 +252,7 @@
       }
       interval = typicalInterval(cands) || interval;
     }
+    if (echoes.length) cands = cands.concat(echoes).sort((p, q) => p.k - q.k);
     // 그래프용 소리 크기(20ms마다, 보통 소리 위로 얼마나 큰지 0~1.2)
     const env = [];
     for (let t = 0; t < T; t += 4) {
@@ -233,10 +271,11 @@
     });
     return {
       probe,
-      onsets: cands.map((c) => ({ t: +at(c.k).toFixed(4), snr: +(Lt[c.kp] - bg[c.k]).toFixed(1), on: +c.on.toFixed(1), broad: +c.broad.toFixed(2), decay: +c.decay.toFixed(2), weak: !!c.weak, virtual: !!c.virtual })),
+      onsets: cands.map((c) => ({ t: +at(c.k).toFixed(4), snr: +(Lt[c.kp] - bg[c.k]).toFixed(1), on: +c.on.toFixed(1), broad: +c.broad.toFixed(2), decay: +c.decay.toFixed(2), weak: !!c.weak, virtual: !!c.virtual, echoOf: c.echoOf != null ? +at(c.echoOf).toFixed(4) : null, rescued: !!c.rescued })),
       env,
       interval,
       echo,
+      echoDelay,
       duration: data.length / sr,
     };
   }
