@@ -1,6 +1,6 @@
-/* 하프타임 자세 상담소 — home.js (처음 화면, 2026-12-08 A+C 디자인 S1)
- * 인사 → 큰 카드(오늘의 연습 · 몸 점 그림+화살표 · 큰 버튼 하나) → 숫자 줄 3개(기록 없을 때) / "지난번 N점 → 오늘은 몇 점?"(기록 있을 때)
- * → 코치 노트(선수라면?/부모라면? 한 문장) → 작은 글씨
+/* 하프타임 자세 상담소 — home.js (처음 화면, 2026-12-10 시안 A '메뉴판')
+ * 인사 → 제목 한 줄 → [매일 연습] 볼 마스터리 → [자세 점검] 기본 자세 · 리프팅 → 곧 나와요 → 지난번 카드 → 코치 노트 → 작은 글씨
+ * 메뉴 한 줄 = 그림 + 이름 + 한 줄 설명 + 배지(내 최고·연속) + 화살표. 누르면 그 화면으로 간다.
  */
 (function () {
   'use strict';
@@ -80,38 +80,69 @@
       h('span', { class: 'last-q' }, h('strong', { class: 'num' }, '?'), h('span', null, isLift ? '오늘은 몇 개?' : '오늘은 몇 점?')));
   }
 
+  /** 메뉴 한 줄 */
+  function menuRow(o) {
+    return h('button', { class: 'card menu-row', type: 'button', on: { click: () => { HT.audio.play('tap'); o.go(); } } },
+      h('span', { class: 'menu-thumb' }, o.thumb),
+      h('span', { class: 'menu-text' },
+        h('span', { class: 'menu-name-row' }, h('strong', { class: 'menu-name' }, o.name), o.badge ? h('span', { class: 'badge' + (o.tone ? ' ' + o.tone : '') }, o.badge) : null),
+        h('span', { class: 'menu-desc' }, o.desc)),
+      h('span', { class: 'ic-wrap menu-chev', html: HT.icon('next', 22) }));
+  }
+  /** 기본 자세 작은 그림 */
+  function stanceThumb() {
+    const W = 64, H = 64;
+    const cv = h('canvas', { width: W * dpr(), height: H * dpr(), style: { width: W + 'px', height: H + 'px' }, 'aria-hidden': 'true' });
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(dpr(), 0, 0, dpr(), 0, 0);
+    const id = HT.coach && HT.coach.ideal('side');
+    if (id) HT.coach.fig(ctx, id.pose, id.aspect, { x: 2, y: 3, w: W - 4, h: H - 8, pad: 0.08 }, { theme: 'light', line: 3.2, dot: 2.8 });
+    return cv;
+  }
+
   HT.screens.register('home', {
     nav: 'home',
     mount(root) {
       const p = HT.profile.get();
       const s = HT.stats.get();
+      const bm = HT.mastery ? HT.mastery.state() : { doneToday: false, streak: 0 };
 
-      root.appendChild(h('p', { class: 'home-greet' }, greeting(p.number)));
+      root.appendChild(h('div', { class: 'page-head' },
+        h('p', { class: 'home-greet' }, greeting(p.number)),
+        h('h1', null, '오늘은 무엇을 해 볼까요?'),
+        h('p', null, '무료 · 영상은 휴대폰 밖으로 안 나가요')));
 
-      /* 큰 카드: 오늘의 연습 */
-      const fig = h('canvas', { class: 'home-fig-cv', role: 'img', 'aria-label': '기본 자세 그림: 살짝 앉기, 엉덩이 뒤로, 무릎은 발끝 방향' });
-      root.appendChild(h('section', { class: 'card home-hero' },
-        h('span', { class: 'badge' }, '오늘의 연습'),
-        h('h1', null, '코치님이 말하는 ‘낮은 자세’, 집에서 점검해요'),
-        h('div', { class: 'fig-box' }, fig),
-        h('button', { class: 'btn btn-primary btn-block btn-lg', type: 'button', on: { click: () => { HT.audio.play('tap'); HT.go('stance', { mode: 'live' }); } } },
-          h('span', { html: HT.icon('camera', 22) }), '기본 자세 점검 시작'),
-        h('p', { class: 'muted small center' }, '폰을 세워 두면 초록색이 될 때까지 한마디씩 알려 줘요'),
-        h('button', { class: 'demo-link', type: 'button', on: { click: () => { HT.audio.play('tap'); HT.go('stance', { demo: 'LIVE' }); } } }, '시범 선수로 먼저 보기')));
-      requestAnimationFrame(() => drawHeroFig(fig));
+      /* 매일 연습 */
+      root.appendChild(h('p', { class: 'sec-label' }, '매일 연습'));
+      root.appendChild(menuRow({
+        name: '볼 마스터리', desc: '하루 5분, 그림 보며 따라 하는 발 연습',
+        badge: bm.doneToday ? '오늘 완료' : bm.streak ? bm.streak + '일 연속' : '약 5분',
+        tone: bm.doneToday ? 'good' : bm.streak ? '' : 'soft',
+        thumb: HT.mastery ? HT.mastery.thumb(64) : h('span', { html: HT.icon('ball', 30) }),
+        go: () => HT.go('mastery'),
+      }));
 
-      /* 기록: 없으면 숫자 줄 3개, 있으면 지난번 카드 */
+      /* 자세 점검 */
+      root.appendChild(h('p', { class: 'sec-label' }, '자세 점검'));
+      root.appendChild(h('div', { class: 'menu-group' },
+        menuRow({
+          name: '기본 자세', desc: '낮게 버티는 준비 자세를 실시간으로 봐요',
+          badge: s.stanceBest ? '최고 ' + s.stanceBest + '점' : '첫 점검 전', tone: s.stanceBest ? '' : 'soft',
+          thumb: stanceThumb(), go: () => HT.go('stance'),
+        }),
+        menuRow({
+          name: '리프팅', desc: '공 차는 소리와 몸 움직임으로 개수를 세요',
+          badge: s.liftBest ? '최고 ' + s.liftBest + '개' : '첫 점검 전', tone: s.liftBest ? '' : 'soft',
+          thumb: h('span', { class: 'menu-ic', html: HT.icon('ball', 34) }), go: () => HT.go('lift'),
+        })));
+
+      /* 곧 나와요 */
+      root.appendChild(h('p', { class: 'sec-label' }, '곧 나와요'));
+      root.appendChild(h('div', { class: 'soon-row' }, ['디딤발 버티기', '빠른 발 10초', '슈팅 자세'].map((t) => h('span', { class: 'soon-chip' }, t))));
+
+      /* 지난번 기록 */
       const last = HT.history.list().filter((e) => e.kind === 'stance' || e.kind === 'lift')[0];
       if (last) root.appendChild(lastCard(last));
-      else {
-        root.appendChild(h('section', { class: 'stat-row', 'aria-label': '내 숫자' },
-          stat('기본 자세 최고', s.stanceBest, '점'),
-          stat('리프팅 최고', s.liftBest, '개'),
-          stat('연습한 날', (s.activeDays || []).length, '일')));
-      }
-      function stat(label, v, unit) {
-        return h('div', { class: 'stat' }, h('span', { class: 'stat-label' }, label), h('span', { class: 'stat-value' }, String(v || 0), h('small', null, unit)));
-      }
 
       /* 코치 노트: 한 문장(날마다 바뀜) */
       const line = h('p', { class: 'coach-note-text' }, NOTES[noteTab][dayIndex(3)]);

@@ -1,0 +1,93 @@
+/* 하프타임 자세 상담소 — mastery.css (2026-12-10 시안 A '메뉴판' + 볼 마스터리)
+ * 글 크기 / 줄 높이: 화면 제목 26/32 · 카드 제목 20/28 · 본문 16/24 · 칩·이름표 14/20 · 작은 글 13/20
+ * 여백: 묶음 이름 → 카드 8 · 카드 사이 12 · 묶음 사이 24 · 카드 안 16
+ */
+
+/* ---------- 화면 머리(제목 + 한 줄) ---------- */
+.page-head { display: flex; flex-direction: column; gap: 4px; padding: 8px 0 0; }
+.page-head h1 { font-size: 26px; line-height: 32px; font-weight: 900; color: var(--ht-navy); margin: 0; text-wrap: balance; }
+.page-head > p { font-size: 16px; line-height: 24px; color: var(--ht-brown); margin: 0; }
+.page-head .home-greet { font-size: 14px; line-height: 20px; font-weight: 800; color: var(--ht-ochre); margin: 0 0 4px; }
+
+/* 묶음 이름: 위 묶음과 24, 아래 카드와 8 (#screen 의 gap 16 을 보정) */
+.sec-label { font-size: 14px; line-height: 20px; font-weight: 800; color: var(--ht-brown); margin: 8px 0 -8px; }
+
+/* ---------- 홈 메뉴 한 줄 ---------- */
+.menu-group { display: flex; flex-direction: column; gap: 12px; }
+.menu-row {
+  flex-direction: row; align-items: center; gap: 12px; width: 100%; min-height: 96px;
+  text-align: left; font: inherit; color: inherit; border: 0; cursor: pointer;
+  -webkit-tap-highlight-color: transparent; transition: transform .12s ease;
+}
+.menu-row:active { transform: scale(.985); }
+.menu-row:focus-visible, .bm-row:focus-visible { outline: 3px solid var(--ht-orange); outline-offset: 2px; }
+.menu-thumb {
+  flex: none; width: 64px; height: 64px; border-radius: 10px; background: var(--ht-paper); border: 1px solid var(--ht-line);
+  display: inline-flex; align-items: center; justify-content: center; overflow: hidden; color: var(--ht-navy);
+}
+.menu-thumb canvas { display: block; }
+.menu-ic { display: inline-flex; }
+.menu-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.menu-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.menu-name { font-size: 20px; line-height: 28px; font-weight: 900; color: var(--ht-navy); }
+.menu-name-row .badge { font-size: 13px; line-height: 20px; padding: 1px 10px; white-space: nowrap; }
+.menu-desc { font-size: 15px; line-height: 22px; color: var(--ht-brown); }
+.menu-chev { flex: none; color: var(--ht-brown); display: inline-flex; }
+
+/* 곧 나와요 */
+.soon-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.soon-chip {
+  display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: 999px;
+  border: 1.5px dashed rgba(112, 88, 60, .45); color: var(--ht-brown); font-size: 14px; line-height: 20px; font-weight: 800;
+}
+
+/* ---------- 볼 마스터리 · 처음 화면 ---------- */
+.bm-today-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bm-today-head h2, .bm-all h2 { font-size: 20px; line-height: 28px; font-weight: 900; color: var(--ht-navy); margin: 0; }
+.bm-today-head .badge { font-size: 13px; line-height: 20px; padding: 1px 10px; }
+.bm-list { display: flex; flex-direction: column; }
+.bm-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 72px; padding: 8px 0;
+  background: transparent; border: 0; border-top: 1px solid var(--ht-line); text-align: left; font: inherit; color: inherit; cursor: pointer;
+}
+.bm-list .bm-row:first-child { border-top: 0; }
+.bm-thumb {
+  flex: none; width: 56px; height: 56px; border-radius: 10px; background: var(--ht-paper); border: 1px solid var(--ht-line);
+  display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+}
+.bm-mini { display: block; }
+.bm-row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.bm-row-text strong { font-size: 17px; line-height: 24px; font-weight: 800; color: var(--ht-navy); }
+.bm-row-text span { font-size: 14px; line-height: 20px; color: var(--ht-brown); }
+.bm-chev { flex: none; color: var(--ht-brown); display: inline-flex; }
+.bm-all { gap: 8px; }
+
+/* ---------- 볼 마스터리 · 따라 하기 ---------- */
+.bm-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bm-step { font-family: var(--ht-num); font-size: 22px; font-weight: 700; color: var(--ht-brown); font-variant-numeric: tabular-nums; }
+.bm-head { display: flex; flex-direction: column; gap: 4px; }
+.bm-name { font-size: 26px; line-height: 32px; font-weight: 900; color: var(--ht-navy); margin: 0; }
+.bm-sub { font-size: 16px; line-height: 24px; color: var(--ht-brown); margin: 0; }
+.bm-stage {
+  position: relative; background: var(--ht-cream); border-radius: var(--r-card); box-shadow: var(--shadow);
+  display: flex; justify-content: center; overflow: hidden; min-width: 0;
+}
+.bm-stage-cv { display: block; max-width: 100%; }
+.bm-foot { position: absolute; top: 12px; left: 12px; font-size: 14px; line-height: 20px; padding: 2px 12px; }
+.bm-timer { display: flex; flex-direction: column; gap: 8px; }
+.bm-time-row { display: flex; align-items: baseline; gap: 8px; }
+.bm-time { font-size: 64px; line-height: 1; color: var(--ht-navy); font-variant-numeric: tabular-nums; }
+.bm-time-label { font-size: 16px; font-weight: 800; color: var(--ht-ochre); }
+.bm-tip-card { gap: 8px; border-left: 4px solid var(--ht-orange); }
+.bm-tip-title { font-size: 14px; line-height: 20px; font-weight: 800; color: var(--ht-brown); }
+.bm-tips { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; font-size: 16px; line-height: 24px; color: var(--ht-ink); font-weight: 700; }
+.bm-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.bm-actions .btn { min-height: 56px; }
+
+/* 끝 */
+.bm-done { align-items: flex-start; gap: 12px; }
+.bm-done h1 { font-size: 24px; line-height: 32px; font-weight: 900; color: var(--ht-navy); margin: 0; text-wrap: balance; }
+.bm-done .week-dots { width: 100%; }
+.bm-streak { display: flex; align-items: baseline; gap: 6px; }
+.bm-streak strong { font-size: 72px; line-height: 1; color: var(--ht-navy); }
+.bm-streak span { font-size: 18px; font-weight: 800; color: var(--ht-ochre); }

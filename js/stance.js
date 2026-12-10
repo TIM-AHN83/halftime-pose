@@ -1067,7 +1067,7 @@
 
   /* ---------- 화면 등록 ---------- */
   HT.screens.register('stance', {
-    nav: 'stance',
+    nav: 'home', // 2026-12-10 시안: 자세 점검은 홈 메뉴에서 들어간다
     mount(root, params) {
       S = newState(root);
       params = params || {};

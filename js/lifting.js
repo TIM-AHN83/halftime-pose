@@ -1251,7 +1251,7 @@
   }
 
   HT.screens.register('lift', {
-    nav: 'stance', // 탭 3칸(2026-12-08): 리프팅은 '연습' 탭 안 전환으로
+    nav: 'home', // 2026-12-10 시안: 자세 점검은 홈 메뉴에서 들어간다(위쪽 전환으로 기본 자세 ↔ 리프팅)
     mount(root, params) {
       fresh();
       S.root = root;

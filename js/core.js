@@ -19,7 +19,7 @@
 (function () {
   'use strict';
   const HT = (window.HT = window.HT || {});
-  HT.version = '2.4.0';
+  HT.version = '2.5.0';
   HT.appName = '하프타임 자세 상담소';
   HT.appSub = '자세 상담소';
   HT.instagram = 'https://www.instagram.com/halftime.footballtalk/';
@@ -503,7 +503,7 @@
   };
   /** 연습 탭 맨 위 전환: 기본 자세 | 리프팅 */
   HT.ui.practiceSwitch = function (active) {
-    return HT.h('div', { class: 'seg practice-seg', role: 'tablist', 'aria-label': '연습 고르기' },
+    return HT.h('div', { class: 'seg practice-seg', role: 'tablist', 'aria-label': '점검 고르기' },
       [['stance', '기본 자세'], ['lift', '리프팅']].map(([id, label]) => HT.h('button', {
         type: 'button', role: 'tab', 'aria-selected': String(active === id), class: active === id ? 'on' : '',
         on: { click: () => { if (active === id) return; HT.audio.play('tap'); HT.go(id); } },
