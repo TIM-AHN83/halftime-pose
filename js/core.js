@@ -19,7 +19,7 @@
 (function () {
   'use strict';
   const HT = (window.HT = window.HT || {});
-  HT.version = '2.2.0';
+  HT.version = '2.3.0';
   HT.appName = '하프타임 자세 상담소';
   HT.appSub = '자세 상담소';
   HT.instagram = 'https://www.instagram.com/halftime.footballtalk/';

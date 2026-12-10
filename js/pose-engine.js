@@ -477,20 +477,56 @@
     return Object.assign(out, { width: canvas.width, height: canvas.height, duration: opts.duration || 5, source: 'frames' });
   }
 
-  async function analyzeVideo(file, opts) {
-    opts = opts || {};
-    let fps = opts.fps || 15;
-    const maxSec = opts.maxSeconds || 60;
-    const eng = await engineFor(opts);
+  /** 닿은 순간 장면 한 장에서 공 찾기: 몸 전체를 감싸게 잘라 크게 → 못 찾으면 아랫몸만 더 크게 → 몸이 없으면 화면 전체 */
+  function ballAt(det, canvas, pose, crop, cropCtx) {
+    const cw = canvas.width, ch = canvas.height;
+    const cands = [];
+    const run = (x, y, s) => {
+      s = Math.min(s, cw, ch);
+      const x0 = Math.max(0, Math.min(cw - s, x)), y0 = Math.max(0, Math.min(ch - s, y));
+      cropCtx.drawImage(canvas, x0, y0, s, s, 0, 0, 320, 320);
+      try { (det.detect(crop).detections || []).forEach((d) => cands.push(toBall(d, x0, y0, s / 320, s / 320))); } catch (e) {}
+    };
+    let Hb = ch * 0.6;
+    if (pose && pose[0] && pose[29] && pose[30]) {
+      const xs = pose.filter(Boolean).map((q) => q.x * cw);
+      const foot = Math.max(pose[29].y, pose[30].y, pose[31] ? pose[31].y : 0, pose[32] ? pose[32].y : 0) * ch;
+      Hb = Math.max(ch * 0.15, (foot - pose[0].y * ch) * 1.1);
+      const x0 = Math.min.apply(null, xs) - Hb * 0.3, x1 = Math.max.apply(null, xs) + Hb * 0.3;
+      const y0 = pose[0].y * ch - Hb * 0.35, y1 = foot + Hb * 0.06;
+      const s = Math.max(x1 - x0, y1 - y0);
+      run((x0 + x1) / 2 - s / 2, (y0 + y1) / 2 - s / 2, s);
+      if (!cands.length && pose[23] && pose[24]) {
+        const hipY = ((pose[23].y + pose[24].y) / 2) * ch, hipX = ((pose[23].x + pose[24].x) / 2) * cw;
+        const s2 = Math.max(foot - hipY, ch * 0.15) * 1.8;
+        run(hipX - s2 / 2, hipY - s2 * 0.35, s2);
+      }
+    } else {
+      try { (det.detect(canvas).detections || []).forEach((d) => cands.push(toBall(d, 0, 0, 1, 1))); } catch (e) {}
+    }
+    const rr = Hb * 0.075; // 공 반지름 ≈ 키의 7.5%
+    const ok = cands.filter((c) => c.r > rr * 0.35 && c.r < rr * 2.6).sort((a, b) => b.score - a.score);
+    const b = ok[0];
+    return b ? { x: b.x / cw, y: b.y / ch, r: b.r / cw, score: +b.score.toFixed(2), src: 'det' } : null;
+  }
+
+  /** 영상 열기(길이·크기 읽기). analyzeVideo·analyzeMoments 가 같이 쓴다 */
+  async function openVideo(file, maxSec) {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     video.muted = true;
     video.playsInline = true;
     video.preload = 'auto';
     video.src = url;
-    let broken = null; // 분석 중에 디코딩이 깨지면 멈추고 안내
-    const onErr = () => { broken = new Error(VIDEO_FORMAT_MSG); broken.friendly = VIDEO_FORMAT_MSG; };
-    video.addEventListener('error', onErr);
+    const box = { video, url, broken: null };
+    box.onErr = () => { box.broken = new Error(VIDEO_FORMAT_MSG); box.broken.friendly = VIDEO_FORMAT_MSG; };
+    video.addEventListener('error', box.onErr);
+    box.close = () => {
+      video.removeEventListener('error', box.onErr);
+      video.removeAttribute('src');
+      try { video.load(); } catch (e) {}
+      URL.revokeObjectURL(url);
+    };
     try {
       await once(video, 'loadedmetadata', 15000, true);
       await once(video, 'loadeddata', 3000);
@@ -506,23 +542,104 @@
         });
         await seek(video, 0);
       }
-      const dur = Math.min(isFinite(video.duration) ? video.duration : maxSec, maxSec);
-      if (opts.fpsLong && dur > (opts.longAfter || 30)) fps = opts.fpsLong; // 긴 영상은 조금 듬성듬성(분석 시간)
+      box.dur = Math.min(isFinite(video.duration) ? video.duration : maxSec, maxSec);
+      box.truncated = video.duration > maxSec;
       const sc = Math.min(1, 720 / Math.max(vw, vh));
-      const cw = Math.round(vw * sc), ch = Math.round(vh * sc);
+      box.cw = Math.round(vw * sc);
+      box.ch = Math.round(vh * sc);
+      return box;
+    } catch (e) {
+      box.close();
+      throw e;
+    }
+  }
+
+  /**
+   * 리프팅 소리 방식(2026-12-10): 소리로 찾은 순간(times, 초)의 장면만 본다.
+   * 순간마다 가운데·앞·뒤(1/30초) 3장면의 몸 점, 공은 가운데 장면(못 찾으면 뒤 장면).
+   * 순간이 40개를 넘으면 가운데 장면만(몸 점이 안 잡힌 순간만 앞뒤까지).
+   * → { width, height, duration, fps:30, moments:[{ t, frames:[{ t, pose, world, ball }] }], snapshot, truncated }
+   */
+  async function analyzeMoments(file, times, opts) {
+    opts = opts || {};
+    const maxSec = opts.maxSeconds || 60;
+    const eng = await prepare({ mode: 'VIDEO', model: opts.model || 'lite', ball: opts.ball !== false }, opts.onStatus);
+    const box = await openVideo(file, maxSec);
+    try {
+      const { video, cw, ch, dur } = box;
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const crop = document.createElement('canvas');
+      crop.width = crop.height = 320;
+      const cropCtx = crop.getContext('2d', { willReadFrequently: true });
+      const list = times.filter((t) => t >= 0 && t <= dur).sort((a, b) => a - b);
+      const dt = 1 / 30;
+      const few = list.length <= 40;
+      const total = list.length * (few ? 3 : 1);
+      const tsBase = lastTs + 1000;
+      let done = 0, snap = null;
+      const moments = [];
+      const grab = async (tt, wantBall, pose0) => {
+        if (opts.signal && opts.signal.aborted) { const e = new Error('취소했어요'); e.aborted = true; throw e; }
+        const tc = Math.max(0, Math.min(dur - 0.02, tt));
+        await seek(video, tc);
+        if (box.broken) throw box.broken;
+        ctx.drawImage(video, 0, 0, cw, ch);
+        let pose = null, world = null;
+        try {
+          const res = eng.pose.detectForVideo(canvas, nextTs(tsBase + tc * 1000));
+          if (res && res.landmarks && res.landmarks[0]) {
+            pose = mapPose(res.landmarks[0]);
+            world = res.worldLandmarks && res.worldLandmarks[0] ? mapWorld(res.worldLandmarks[0]) : null;
+          }
+        } catch (e) {}
+        let ball = null;
+        if (wantBall && eng.det) ball = ballAt(eng.det, canvas, pose || pose0, crop, cropCtx);
+        const fr = { t: tt, pose, world, ball };
+        if (!snap && pose) { try { snap = { t: tt, url: canvas.toDataURL('image/jpeg', 0.82), pose }; } catch (e) {} }
+        done++;
+        if (opts.onFrame) { try { opts.onFrame(fr, canvas, done - 1, total); } catch (e) {} }
+        if (opts.onProgress) opts.onProgress(Math.min(1, done / total));
+        await breathe();
+        return fr;
+      };
+      for (const t of list) {
+        const c = await grab(t, true, null);
+        const frames = [c];
+        if (few || !c.pose) {
+          // 앞뒤 장면: 몸 점은 늘 보고, 공은 가운데에서 못 찾았을 때 뒤 장면(공이 땅에서 튀어 오르는 때)만 — 공 찾기가 가장 느려서
+          frames.unshift(await grab(t - dt, false, c.pose));
+          frames.push(await grab(t + dt, !c.ball, c.pose));
+        }
+        moments.push({ t, frames });
+      }
+      return { width: cw, height: ch, duration: dur, fps: 30, moments, snapshot: snap, truncated: box.truncated, source: 'moments' };
+    } finally {
+      box.close();
+    }
+  }
+
+  async function analyzeVideo(file, opts) {
+    opts = opts || {};
+    let fps = opts.fps || 15;
+    const maxSec = opts.maxSeconds || 60;
+    const eng = await engineFor(opts);
+    const box = await openVideo(file, maxSec);
+    try {
+      const { video, cw, ch, dur } = box;
+      if (opts.fpsLong && dur > (opts.longAfter || 30)) fps = opts.fpsLong; // 긴 영상은 조금 듬성듬성(분석 시간)
       const canvas = document.createElement('canvas');
       canvas.width = cw;
       canvas.height = ch;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       const n = Math.max(1, Math.floor(dur * fps));
       if (opts.onStatus) opts.onStatus(opts.ball === false ? '몸의 점을 찾고 있어요' : '몸과 공의 점을 찾고 있어요');
-      const out = await runFrames(eng, canvas, ctx, n, fps, (t) => seek(video, t + 0.25 / fps).then(() => { if (broken) throw broken; ctx.drawImage(video, 0, 0, cw, ch); }), opts, 2);
-      return Object.assign(out, { width: cw, height: ch, duration: dur, source: 'video', truncated: video.duration > maxSec });
+      const out = await runFrames(eng, canvas, ctx, n, fps, (t) => seek(video, t + 0.25 / fps).then(() => { if (box.broken) throw box.broken; ctx.drawImage(video, 0, 0, cw, ch); }), opts, 2);
+      return Object.assign(out, { width: cw, height: ch, duration: dur, source: 'video', truncated: box.truncated });
     } finally {
-      video.removeEventListener('error', onErr);
-      video.removeAttribute('src');
-      try { video.load(); } catch (e) {}
-      URL.revokeObjectURL(url);
+      box.close();
     }
   }
 
@@ -682,6 +799,7 @@
     load,
     prepare,
     analyzeVideo,
+    analyzeMoments,
     analyzeFrames,
     analyzeImage,
     live,

@@ -153,6 +153,7 @@
       ['footprint', '2~3m 떨어져서, 세로로', '휴대폰은 세워 두거나 어른이 들고'],
       ['sparkle', '밝은 곳에서', '어두우면 공을 놓치기 쉬워요'],
       ['clock', '1분 안으로, 보통 속도로 찍어요', '슬로모션은 안 돼요(가능하면 60fps)'],
+      ['soundOn', '소리를 켠 채로', '공 차는 "툭" 소리로 세요. 숫자는 크게 세지 않아도 돼요'],
     ];
     root.appendChild(HT.ui.fold('camera', '이렇게 찍으면 잘 세어요', [
       h('div', { html: guideArt() }),
@@ -200,7 +201,7 @@
     S.resultShown = false;
     window.scrollTo(0, 0);
     const title = kind === 'demo' ? HT.liftSim.PROFILES[S.demoId].name + ' 분석' : '우리 아이 영상 분석';
-    const sub = kind === 'demo' ? HT.liftSim.PROFILES[S.demoId].level + ' · ' + HT.liftSim.PROFILES[S.demoId].desc : '몸 움직임과 공을 따라가며 세어요';
+    const sub = kind === 'demo' ? HT.liftSim.PROFILES[S.demoId].level + ' · ' + HT.liftSim.PROFILES[S.demoId].desc : '공 차는 소리와 몸 움직임으로 세어요';
     root.appendChild(HT.ui.head(title, sub, () => renderHome()));
 
     const stage = h('div', { class: 'lf-stage', style: { aspectRatio: aspect || '9 / 16' } });
@@ -630,7 +631,9 @@
         runsTxt ? h('span', { class: 'badge soft' }, runsTxt) : null,
         res.weakCount >= 2 ? h('span', { class: 'badge soft' }, '약한 발 연속 ' + res.weakCount + '개') : null,
         res.confidence === 'mid' ? h('span', { class: 'badge' }, '개수를 한 번 확인해 주세요') : null) : null,
-      res.confidence === 'low' ? h('p', { class: 'small lf-warn-note' }, '공이 잘 안 보였어요 — 개수를 확인해 주세요. 옆에서, 밝은 곳에서 다시 찍으면 더 정확해요.') : null
+      res.confidence === 'low' ? h('p', { class: 'small lf-warn-note' }, res.meta && res.meta.mode === 'sound'
+        ? '닿은 순간의 몸이 잘 안 보였어요 — 개수를 확인해 주세요. 온몸이 나오게, 소리를 켜고 다시 찍으면 더 정확해요.'
+        : '공이 잘 안 보였어요 — 개수를 확인해 주세요. 옆에서, 밝은 곳에서 다시 찍으면 더 정확해요.') : null
     );
     box.appendChild(main);
     box.appendChild(h('div', { class: 'card lf-surf-card' }, h('h3', null, '닿은 곳'), surfaceBars(res), touchSeq(res)));
@@ -711,8 +714,9 @@
     });
     return h('div', { class: 'stack-8' },
       list,
-      h('p', { class: 'muted small' },
-        '공이 보인 시간 ' + Math.round(res.ballSeenRatio * 100) + '% · 몸이 보인 시간 ' + Math.round(res.poseSeenRatio * 100) + '% · 자세 점수는 9가지 점검에서 고칠 점만큼 뺀 값이에요(100점 만점, 개수와는 따로).'),
+      h('p', { class: 'muted small' }, res.meta && res.meta.mode === 'sound'
+        ? '공 차는 소리로 닿은 순간 ' + res.meta.sounds + '번을 찾고, 그 순간의 몸을 봤어요(몸이 보임 ' + Math.round(res.poseSeenRatio * 100) + '% · 공이 보임 ' + Math.round(res.ballSeenRatio * 100) + '%). 공 높이는 이 방법으로 재지 않아요. 자세 점수는 점검 항목에서 고칠 점만큼 뺀 값이에요(100점 만점, 개수와는 따로).'
+        : '공이 보인 시간 ' + Math.round(res.ballSeenRatio * 100) + '% · 몸이 보인 시간 ' + Math.round(res.poseSeenRatio * 100) + '% · 자세 점수는 9가지 점검에서 고칠 점만큼 뺀 값이에요(100점 만점, 개수와는 따로).'),
       h('p', { class: 'muted small' }, LIMIT_NOTE + ' 아이에게는 잘한 점 하나와 고칠 점 하나만 말해 주는 게 좋아요.'));
   }
 
@@ -1026,41 +1030,92 @@
     cancel.addEventListener('click', () => { if (S.abort) S.abort.abort(); renderHome(); });
     const pctx = ui.canvas.getContext('2d');
     let poseN = 0, ballN = 0;
+    const onProgress = (k) => {
+      if (stale()) return;
+      const v = Math.round(k * 100);
+      pct.textContent = v;
+      bar.firstChild.style.width = v + '%';
+      bar.setAttribute('aria-valuenow', String(v));
+    };
+    const preview = (fr, cvs) => {
+      // 지금 보는 장면 + 점 미리 보기
+      const r = ui.canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.round(r.width * dpr), hh = Math.round(r.height * dpr);
+      if (ui.canvas.width !== w) ui.canvas.width = w;
+      if (ui.canvas.height !== hh) ui.canvas.height = hh;
+      pctx.drawImage(cvs, 0, 0, w, hh);
+      drawSkeleton(pctx, fr.pose, w, hh, dpr);
+      if (fr.ball) {
+        pctx.strokeStyle = C.orange; pctx.lineWidth = 3 * dpr;
+        pctx.beginPath(); pctx.arc(fr.ball.x * w, fr.ball.y * hh, fr.ball.r * w + 4 * dpr, 0, Math.PI * 2); pctx.stroke();
+      }
+    };
     try {
-      // 공이 발에 닿는 순간은 아주 짧다 → 초당 30장면(30초 넘는 영상은 20장면), 발·무릎 점이 정확한 full 모델
+      // ① 소리 방식(2026-12-10): 공 차는 "툭" 소리로 닿은 순간을 찾고, 그 순간의 장면만 본다 → 휴대폰에서 훨씬 빠르다
+      //    (부모가 공을 눌러 준 다시 분석이면 소리 방식은 이미 안 된 것 → 건너뜀)
+      let sound = null;
+      if (!seed) {
+        msg.textContent = '공 차는 소리를 듣고 있어요';
+        try {
+          const audio = await HT.liftAudio.decode(file);
+          if (audio) sound = HT.liftAudio.onsets(audio.data, audio.sr);
+        } catch (e) { sound = null; }
+      }
+      if (stale()) return;
+      const MAX_SEC = 60;
+      if (sound) sound.onsets = sound.onsets.filter((o) => o.t <= MAX_SEC);
+      if (sound && sound.onsets.filter((o) => !o.weak).length >= 2) {
+        found.textContent = '공 소리 ' + sound.onsets.length + '번을 찾았어요';
+        let fi = 0;
+        const mt = await HT.pose.analyzeMoments(file, sound.onsets.map((o) => o.t), {
+          model: 'lite', // 순간 장면만 보니 가벼운 모델로도 발·허벅지가 들렸는지는 충분히 보인다(속도 우선)
+          maxSeconds: MAX_SEC,
+          signal: S.abort.signal,
+          onStatus: (s) => { if (!stale()) msg.textContent = s; },
+          onProgress,
+          onFrame: (fr, cvs, i, n) => {
+            if (stale()) return;
+            if (fr.pose) poseN++;
+            if (fr.ball) ballN++;
+            fi = i + 1;
+            msg.textContent = '공이 닿은 순간의 몸을 보고 있어요';
+            found.textContent = '공 소리 ' + sound.onsets.length + '번 · ' + fi + ' / ' + n + ' 장면 · 몸 점 ' + poseN + ' · 공 ' + ballN;
+            preview(fr, cvs);
+          },
+        });
+        if (stale()) return;
+        const res = HT.liftAnalyzer.analyzeTouches({
+          width: mt.width, height: mt.height, duration: mt.duration, fps: 30,
+          onsets: sound.onsets, moments: mt.moments, env: sound.env, interval: sound.interval,
+        }, { strongFoot: HT.profile.get().strongFoot });
+        if (res.totalTouches) {
+          finishVideo(ui, over, momentsTrack(mt), res);
+          return;
+        }
+        // 소리는 났는데 공이 닿은 순간이 확인되지 않음 → 아래 예전 방식으로
+      }
+      poseN = 0; ballN = 0;
+      const note = seed ? null : sound ? '소리로 잘 못 찾아서, 화면으로 공을 따라가요(조금 오래 걸려요)' : '영상에 소리가 없어서, 화면으로 공을 따라가요(조금 오래 걸려요)';
+      if (note) msg.textContent = note;
+      // ② 예전 방식(소리 없는 영상): 공이 발에 닿는 순간은 아주 짧다 → 초당 20장면(30초 넘는 영상은 15장면), 발·무릎 점이 정확한 full 모델
       const track = await HT.pose.analyzeVideo(file, {
-        fps: 30,
-        fpsLong: 20,
+        fps: 20,
+        fpsLong: 15,
         longAfter: 30,
         model: 'full',
         maxSeconds: 60,
         seedBall: seed,
         signal: S.abort.signal,
-        onStatus: (s) => { if (!stale()) msg.textContent = s; },
-        onProgress: (k) => {
-          if (stale()) return;
-          const v = Math.round(k * 100);
-          pct.textContent = v;
-          bar.firstChild.style.width = v + '%';
-          bar.setAttribute('aria-valuenow', String(v));
-        },
+        // 도구 내려받기 안내만 잠깐 보여 주고, 나머지는 "소리가 없어서…" 안내를 그대로 둔다
+        onStatus: (s) => { if (!stale()) msg.textContent = note && !/불러오|내려받/.test(s) ? note : s; },
+        onProgress,
         onFrame: (fr, cvs, i, n) => {
           if (stale()) return;
           if (fr.pose) poseN++;
           if (fr.ball) ballN++;
           found.textContent = (i + 1) + ' / ' + n + ' 장면 · 몸 점 ' + poseN + ' · 공 ' + ballN;
-          // 지금 보는 장면 + 점 미리 보기
-          const r = ui.canvas.getBoundingClientRect();
-          const dpr = Math.min(2, window.devicePixelRatio || 1);
-          const w = Math.round(r.width * dpr), hh = Math.round(r.height * dpr);
-          if (ui.canvas.width !== w) ui.canvas.width = w;
-          if (ui.canvas.height !== hh) ui.canvas.height = hh;
-          pctx.drawImage(cvs, 0, 0, w, hh);
-          drawSkeleton(pctx, fr.pose, w, hh, dpr);
-          if (fr.ball) {
-            pctx.strokeStyle = C.orange; pctx.lineWidth = 3 * dpr;
-            pctx.beginPath(); pctx.arc(fr.ball.x * w, fr.ball.y * hh, fr.ball.r * w + 4 * dpr, 0, Math.PI * 2); pctx.stroke();
-          }
+          preview(fr, cvs);
         },
       });
       if (stale()) return;
@@ -1123,9 +1178,28 @@
     });
   }
 
-  function finishVideo(ui, over, track) {
+  /** 소리 방식 결과를 재생기에 넣을 수 있게: 30장면/초 틀에, 닿은 순간 앞뒤 0.12초 동안 그 순간의 몸 점을 보여 준다 */
+  function momentsTrack(mt) {
+    const fps = 30;
+    const n = Math.max(1, Math.floor(mt.duration * fps) + 1);
+    const frames = [];
+    for (let i = 0; i < n; i++) frames.push({ t: i / fps, pose: null, ball: null });
+    const near = new Array(n).fill(Infinity);
+    mt.moments.forEach((m) => m.frames.forEach((f) => {
+      if (!f.pose && !f.ball) return;
+      const c = Math.round(f.t * fps);
+      for (let i = Math.max(0, c - 4); i <= Math.min(n - 1, c + 4); i++) {
+        const d = Math.abs(i / fps - f.t);
+        if (f.pose && d < near[i]) { near[i] = d; frames[i].pose = f.pose; }
+      }
+      if (f.ball && c >= 0 && c < n) frames[c].ball = f.ball;
+    }));
+    return { fps, width: mt.width, height: mt.height, duration: mt.duration, frames, snapshot: mt.snapshot, truncated: mt.truncated, source: 'moments', sound: true };
+  }
+
+  function finishVideo(ui, over, track, res0) {
     {
-      const res = HT.liftAnalyzer.analyze(track, { strongFoot: HT.profile.get().strongFoot });
+      const res = res0 || HT.liftAnalyzer.analyze(track, { strongFoot: HT.profile.get().strongFoot });
       S.track = track;
       S.res = res;
       over.remove();
@@ -1140,7 +1214,7 @@
         showResult(ui);
         return;
       }
-      ui.status.textContent = track.seeded ? '눌러 준 공을 따라가며 셌어요' : '분석 끝! 다시 보면서 확인해요';
+      ui.status.textContent = track.sound ? '공 소리로 세었어요! 다시 보면서 확인해요' : track.seeded ? '눌러 준 공을 따라가며 셌어요' : '분석 끝! 다시 보면서 확인해요';
       try { if (S.video) S.video.currentTime = 0; } catch (e) {}
       S.player.play();
     }
